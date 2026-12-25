@@ -1,0 +1,6 @@
+{
+  "name": "codiCature",
+  "description": "IT & cybersecurity solutions agency website with an internal client, renewal, quotation, and GST billing portal backed by a Hostinger MySQL PHP REST API.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}

@@ -1,0 +1,23 @@
+# codiCature Hostinger PHP REST API — Security & Routing Rules
+
+<IfModule mod_rewrite.c>
+  RewriteEngine On
+  # Forward Authorization Bearer header to PHP on Apache / LiteSpeed (Hostinger)
+  RewriteCond %{HTTP:Authorization} ^(.*)
+  RewriteRule .* - [e=HTTP_AUTHORIZATION:%1]
+</IfModule>
+
+# Block direct HTTP access to internal helper / credential files
+<FilesMatch "^(config|db|cors|auth_helper)\.php$">
+  Require all denied
+</FilesMatch>
+
+# Disable directory listing
+Options -Indexes
+
+# Prevent caching of API JSON responses
+<IfModule mod_headers.c>
+  Header set X-Content-Type-Options "nosniff"
+  Header set Referrer-Policy "strict-origin-when-cross-origin"
+  Header set Cache-Control "no-store, no-cache, must-revalidate"
+</IfModule>
