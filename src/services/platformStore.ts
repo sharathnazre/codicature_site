@@ -9,7 +9,7 @@ import {
 } from '../types/enterprise';
 import { createInitialEnterpriseState } from '../data/cmsDefaults';
 import { todayISO } from '../utils/formatters';
-import { API_CONFIG, getSavedApiBaseUrl } from '../config/api.js';
+import { API_CONFIG, getApiResolutionInfo, getSavedApiBaseUrl } from '../config/api.js';
 
 function apiEndpoint(key: keyof typeof API_CONFIG.endpoints): string {
   const baseUrl = getSavedApiBaseUrl();
@@ -405,6 +405,9 @@ export function canAccessModule(user: EnterpriseUser | null, moduleKey: ModuleKe
 
 export interface DbTestResult {
   ok: boolean;
+  http_status?: number;
+  endpoint?: string;
+  is_preview?: boolean;
   environment?: string;
   timezone?: string;
   default_currency?: string;
@@ -420,31 +423,41 @@ export interface DbTestResult {
     ext_fileinfo: boolean;
     uploads_writable: boolean;
     env_configured: boolean;
+    env_file_found?: boolean;
+    env_file_location?: string;
+    token_configured?: boolean;
     schema_file_exists: boolean;
   };
   database?: {
     connected: boolean;
+    engine?: string;
     error_code: string | null;
     message: string;
     server_version: string | null;
     charset: string | null;
     session_tz: string | null;
     tables_count: number;
+    required_tables_count?: number;
     missing_tables: string[];
     missing_tables_count?: number;
     schema_ready: boolean;
     schema_version?: string | null;
     pending_migrations_count?: number;
+    privileges_checked?: boolean;
     privileges_ok?: boolean | null;
+    missing_grants?: string[];
     is_installed: boolean;
     users_count: number;
     workspace_ready: boolean;
+    auto_install_ready?: boolean;
   };
   error?: string;
 }
 
 export interface ApiAuthStatus {
   isLive: boolean;
+  httpStatus?: number;
+  endpoint?: string;
   dbConnected: boolean;
   schemaReady: boolean;
   isInstalled: boolean;
@@ -456,24 +469,61 @@ export interface ApiAuthStatus {
   error?: string;
 }
 
+function describeHttpFailure(endpoint: string, status: number): string {
+  if (status === 404) {
+    return `HTTP 404 — ${endpoint} was not found. Confirm Hostinger is deploying the compiled production branch (so /api/ is at the web root instead of /public/api/).`;
+  }
+  if (status === 403) {
+    return `HTTP 403 — Access denied for ${endpoint}. Check .htaccess rules and file permissions.`;
+  }
+  if (status >= 500) {
+    return `HTTP ${status} — Server error executing ${endpoint}. Check Hostinger PHP error logs.`;
+  }
+  return `HTTP ${status} — Unexpected response from ${endpoint}.`;
+}
+
 export async function testDatabaseConnection(): Promise<DbTestResult> {
-  const baseUrl = getSavedApiBaseUrl();
-  if (!baseUrl) {
+  const info = getApiResolutionInfo();
+  if (info.isPreview) {
     return {
       ok: false,
-      error: 'Running in local preview mode (no live PHP API endpoint active). Live MySQL connectivity can only be tested on Hostinger or a PHP server.',
+      is_preview: true,
+      error: `Preview host detected (${info.host || 'localhost'}) with no external PHP API configured. Live MySQL connectivity runs on Hostinger via /api/db_test.php.`,
     };
   }
+  const endpoint = `${info.baseUrl}${API_CONFIG.endpoints.dbTest}`;
   const headers: Record<string, string> = {};
   if (memoryToken) {
     headers.Authorization = `Bearer ${memoryToken}`;
   }
-  const res = await fetch(apiEndpoint('dbTest'), { headers, cache: 'no-store' });
-  const data = await res.json().catch(() => null);
-  if (!data) {
-    return { ok: false, error: 'Database test endpoint returned an unexpected response. Confirm /api/db_test.php is uploaded.' };
+  try {
+    const res = await fetch(endpoint, { headers, cache: 'no-store' });
+    const contentType = res.headers.get('content-type') || '';
+    const isJson = contentType.includes('application/json');
+    const data = isJson ? await res.json().catch(() => null) : null;
+    if (!data) {
+      return {
+        ok: false,
+        http_status: res.status,
+        endpoint,
+        error: describeHttpFailure(endpoint, res.status),
+      };
+    }
+    return {
+      ...(data as DbTestResult),
+      http_status: res.status,
+      endpoint,
+      error: !res.ok && !data.database?.message ? (data.error || describeHttpFailure(endpoint, res.status)) : data.error,
+    };
+  } catch (err) {
+    const detail = err instanceof Error ? err.message : 'Network error';
+    return {
+      ok: false,
+      http_status: 0,
+      endpoint,
+      error: `Network error reaching ${endpoint} (${detail}). Confirm the PHP API is deployed at ${info.baseUrl}.`,
+    };
   }
-  return data as DbTestResult;
 }
 
 export interface AdminDiagnosticsResult {
@@ -606,8 +656,8 @@ export async function testSmtpEmail(to: string): Promise<{ ok: boolean; stage: s
 }
 
 export async function checkApiAuthStatus(): Promise<ApiAuthStatus> {
-  const baseUrl = getSavedApiBaseUrl();
-  if (!baseUrl) {
+  const info = getApiResolutionInfo();
+  if (info.isPreview) {
     return {
       isLive: false,
       dbConnected: false,
@@ -617,22 +667,28 @@ export async function checkApiAuthStatus(): Promise<ApiAuthStatus> {
       requiresInstallToken: false,
     };
   }
+  const endpoint = `${info.baseUrl}${API_CONFIG.endpoints.auth}`;
   try {
-    const res = await fetch(`${apiEndpoint('auth')}?action=status`, { cache: 'no-store' });
-    if (!res.ok) {
+    const res = await fetch(`${endpoint}?action=status`, { cache: 'no-store' });
+    const contentType = res.headers.get('content-type') || '';
+    const data = contentType.includes('application/json') ? await res.json().catch(() => null) : null;
+    if (!res.ok || !data) {
       return {
         isLive: true,
+        httpStatus: res.status,
+        endpoint,
         dbConnected: false,
         schemaReady: false,
         isInstalled: false,
         needsSetup: true,
         requiresInstallToken: false,
-        error: 'PHP API returned an error. Check server .env configuration.',
+        error: data?.error || describeHttpFailure(endpoint, res.status),
       };
     }
-    const data = await res.json();
     return {
       isLive: true,
+      httpStatus: res.status,
+      endpoint,
       dbConnected: Boolean(data.db_connected ?? data.ok),
       schemaReady: Boolean(data.schema_ready),
       isInstalled: Boolean(data.is_installed),
@@ -643,15 +699,18 @@ export async function checkApiAuthStatus(): Promise<ApiAuthStatus> {
       defaultCurrency: data.default_currency,
       error: data.error,
     };
-  } catch {
+  } catch (err) {
+    const detail = err instanceof Error ? err.message : 'Network error';
     return {
       isLive: true,
+      httpStatus: 0,
+      endpoint,
       dbConnected: false,
       schemaReady: false,
       isInstalled: false,
       needsSetup: true,
       requiresInstallToken: false,
-      error: 'Unable to reach /api/auth.php.',
+      error: `Network error reaching ${endpoint} (${detail}).`,
     };
   }
 }
@@ -1200,8 +1259,8 @@ export interface InstallRequirementCheck {
 }
 
 export async function getInstallWizardStatus(): Promise<InstallWizardStatus> {
-  const endpoint = apiEndpoint('install');
-  if (!endpoint) {
+  const info = getApiResolutionInfo();
+  if (info.isPreview) {
     return {
       isLive: false,
       ok: false,
@@ -1210,13 +1269,15 @@ export async function getInstallWizardStatus(): Promise<InstallWizardStatus> {
       requires_install_token: true,
       token_configured: false,
       env_file_found: false,
-      error: 'Running in local preview mode without a live PHP server. Upload the production build to Hostinger to run /install.',
+      error: `Preview host detected (${info.host || 'localhost'}). Deploy the production branch to Hostinger to run /install against /api/install.php.`,
     };
   }
+  const endpoint = `${info.baseUrl}${API_CONFIG.endpoints.install}`;
   try {
     const res = await fetch(`${endpoint}?action=status`, { cache: 'no-store' });
-    const data = await res.json().catch(() => null);
-    if (!data) {
+    const contentType = res.headers.get('content-type') || '';
+    const data = contentType.includes('application/json') ? await res.json().catch(() => null) : null;
+    if (!res.ok || !data) {
       return {
         isLive: true,
         ok: false,
@@ -1225,7 +1286,7 @@ export async function getInstallWizardStatus(): Promise<InstallWizardStatus> {
         requires_install_token: true,
         token_configured: false,
         env_file_found: false,
-        error: 'Installer endpoint returned an unexpected response.',
+        error: data?.error || describeHttpFailure(endpoint, res.status),
       };
     }
     return {
@@ -1238,7 +1299,8 @@ export async function getInstallWizardStatus(): Promise<InstallWizardStatus> {
       env_file_found: Boolean(data.env_file_found),
       error: data.error,
     };
-  } catch {
+  } catch (err) {
+    const detail = err instanceof Error ? err.message : 'Network error';
     return {
       isLive: true,
       ok: false,
@@ -1247,7 +1309,7 @@ export async function getInstallWizardStatus(): Promise<InstallWizardStatus> {
       requires_install_token: true,
       token_configured: false,
       env_file_found: false,
-      error: 'Unable to reach /api/install.php. Confirm the PHP backend is uploaded.',
+      error: `Network error reaching ${endpoint} (${detail}). Confirm the compiled production branch is deployed.`,
     };
   }
 }

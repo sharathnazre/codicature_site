@@ -4,7 +4,8 @@ declare(strict_types=1);
 /**
  * codiCature Database Connectivity & Hosting Check (/api/db_test.php)
  *
- * Reports real PHP/MySQL connectivity, privilege, schema & migration readiness
+ * Reports real PHP/MySQL connectivity (via PDO from server .env), privilege checks,
+ * missing tables, migration readiness, and safe installation state
  * WITHOUT EVER exposing DB_HOST, DB_NAME, DB_USER, DB_PASS, DSN, or raw PDO strings.
  */
 
@@ -16,9 +17,13 @@ require_once __DIR__ . '/bootstrap_helper.php';
 require_once __DIR__ . '/migration_runner.php';
 
 $config = require __DIR__ . '/config.php';
+$envMeta = envLoaderMeta();
 
 $uploadsDir = (string)($config['upload']['dir'] ?? (dirname(__DIR__) . '/uploads'));
-$envLoaded = envValue('DB_HOST') !== '' && envValue('DB_NAME') !== '' && envValue('DB_USER') !== '';
+$envLoaded = trim((string)($config['db']['host'] ?? '')) !== ''
+    && trim((string)($config['db']['name'] ?? '')) !== ''
+    && trim((string)($config['db']['user'] ?? '')) !== '';
+$tokenConfigured = strlen((string)($config['install_token'] ?? '')) >= 12;
 
 $checks = [
     'php_version_ok'     => version_compare(PHP_VERSION, '8.1.0', '>='),
@@ -31,6 +36,9 @@ $checks = [
     'ext_fileinfo'       => extension_loaded('fileinfo'),
     'uploads_writable'   => is_dir($uploadsDir) && is_writable($uploadsDir),
     'env_configured'     => $envLoaded,
+    'env_file_found'     => !empty($envMeta['file_found']),
+    'env_file_location'  => (string)($envMeta['file_location'] ?? 'none'),
+    'token_configured'   => $tokenConfigured,
     'schema_file_exists' => is_file(dirname(__DIR__) . '/codicature_schema.sql'),
 ];
 
@@ -39,21 +47,26 @@ $requiredTables = getRequiredTablesList();
 
 $dbResult = [
     'connected'                => false,
+    'engine'                   => strtoupper((string)($config['db']['engine'] ?? 'mysql')),
     'error_code'               => null,
     'message'                  => '',
     'server_version'           => null,
     'charset'                  => null,
     'session_tz'               => null,
     'tables_count'             => 0,
+    'required_tables_count'    => count($requiredTables),
     'missing_tables'           => [],
     'missing_tables_count'     => 0,
     'schema_ready'             => false,
     'schema_version'           => null,
     'pending_migrations_count' => 0,
+    'privileges_checked'       => false,
     'privileges_ok'            => null,
+    'missing_grants'           => [],
     'is_installed'             => false,
     'users_count'              => 0,
     'workspace_ready'          => false,
+    'auto_install_ready'       => false,
 ];
 
 try {
@@ -83,14 +96,14 @@ try {
     }
     $dbResult['schema_ready'] = count($missing) === 0;
     $dbResult['missing_tables_count'] = count($missing);
-    $dbResult['missing_tables'] = $isAdmin ? $missing : [];
 
     $mig = inspectMigrationStatus($pdo, dirname(__DIR__) . '/migrations');
     $dbResult['schema_version'] = $mig['schema_version'];
     $dbResult['pending_migrations_count'] = $mig['pending_count'];
 
     $privs = dbCheckPrivileges($pdo);
-    $dbResult['privileges_ok'] = $privs['checked'] ? $privs['has_all_required'] : null;
+    $dbResult['privileges_checked'] = (bool)$privs['checked'];
+    $dbResult['privileges_ok'] = $privs['checked'] ? (bool)$privs['has_all_required'] : null;
 
     if (in_array('users', $tableSet, true)) {
         $dbResult['users_count'] = (int)$pdo->query('SELECT COUNT(*) FROM users')->fetchColumn();
@@ -103,6 +116,25 @@ try {
         $dbResult['is_installed'] = $state ? ((int)$state['is_installed'] === 1) : ($dbResult['users_count'] > 0);
     } else {
         $dbResult['is_installed'] = $dbResult['users_count'] > 0;
+    }
+
+    // Share missing table & grant names only to authenticated admins OR while installation is still unlocked
+    $canInspectSchemaDetails = $isAdmin || !$dbResult['is_installed'];
+    $dbResult['missing_tables'] = $canInspectSchemaDetails ? $missing : [];
+    $dbResult['missing_grants'] = $canInspectSchemaDetails ? $privs['missing'] : [];
+
+    // Ready for authorized automatic install when DB connects, privileges pass, token is configured, and not locked
+    $privsReady = !$privs['checked'] || (bool)$privs['has_all_required'];
+    $dbResult['auto_install_ready'] = $dbResult['connected']
+        && !$dbResult['is_installed']
+        && $privsReady
+        && $tokenConfigured
+        && $checks['schema_file_exists'];
+
+    if (!$dbResult['schema_ready']) {
+        $dbResult['message'] = 'MySQL connected, but ' . count($missing) . ' required table(s) are missing. Ready for authorized installation.';
+    } elseif (!$privsReady) {
+        $dbResult['message'] = 'MySQL connected, but required database privileges are missing.';
     }
 } catch (Throwable $e) {
     $classified = classifyDatabaseError($e);

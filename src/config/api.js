@@ -1,15 +1,12 @@
 /**
  * codiCature Central URL-Agnostic API Configuration
  *
- * Production / Staging behavior (staging.codicature.com, codicature.com, any custom domain):
- *   Automatically uses same-origin relative path `/api` — ZERO hardcoded domains!
- *   Promote from staging.codicature.com -> codicature.com without rebuilding or changing code.
+ * Production behavior (codicature.com, www.codicature.com, any hosted domain):
+ *   Always uses same-origin relative path `/api` (unless a non-empty override is configured).
+ *   NEVER classifies a hosted domain as "local preview mode".
  *
- * Optional override:
- *   Set VITE_API_BASE_URL at build time, or configure inside Admin -> Hostinger Setup.
- *
- * Local preview behavior (localhost / AI Studio preview without PHP):
- *   Detects non-PHP preview host and enables safe preview mode only if no API URL is set.
+ * Local / AI Studio preview behavior (localhost, 127.0.0.1, *.run.app, *.googleusercontent.com):
+ *   Enables preview mode only when no explicit API URL is set.
  */
 
 export const DEFAULT_API_BASE_URL = (import.meta.env.VITE_API_BASE_URL || '').trim().replace(/\/+$/, '');
@@ -18,39 +15,77 @@ const STORAGE_URL_KEY = 'codicature_api_base_url';
 
 export function isPreviewHost() {
   if (typeof window === 'undefined') return true;
-  const host = window.location.hostname || '';
+  const host = (window.location.hostname || '').toLowerCase();
   return (
     host === 'localhost' ||
     host === '127.0.0.1' ||
+    host === '::1' ||
     host.endsWith('.run.app') ||
     host.endsWith('.googleusercontent.com')
   );
 }
 
 /**
- * Returns the active PHP REST API base URL without trailing slash, or '' if running
- * in pure client preview mode (localhost / AI Studio without a configured API URL).
+ * Resolve the active PHP REST API base URL along with diagnostic source metadata.
  */
-export function getSavedApiBaseUrl() {
+export function getApiResolutionInfo() {
+  const host = typeof window !== 'undefined' ? window.location.hostname || '' : '';
+  const previewHost = isPreviewHost();
+
   try {
     const saved = window.localStorage.getItem(STORAGE_URL_KEY);
-    if (saved !== null) {
-      return saved.trim().replace(/\/+$/, '');
+    const cleaned = saved ? saved.trim().replace(/\/+$/, '') : '';
+    if (cleaned) {
+      return {
+        baseUrl: cleaned,
+        isPreview: false,
+        isPreviewHost: previewHost,
+        source: 'override',
+        host,
+      };
     }
   } catch {
     // Ignore storage access errors
   }
-  if (DEFAULT_API_BASE_URL) {
-    if (DEFAULT_API_BASE_URL === '/api' && isPreviewHost()) {
-      return '';
-    }
-    return DEFAULT_API_BASE_URL;
+
+  // On any real hosted domain (e.g. codicature.com), always use same-origin /api (or configured build base URL)
+  if (!previewHost) {
+    const prodBase = DEFAULT_API_BASE_URL || '/api';
+    return {
+      baseUrl: prodBase,
+      isPreview: false,
+      isPreviewHost: false,
+      source: DEFAULT_API_BASE_URL ? 'env' : 'same_origin',
+      host,
+    };
   }
-  // On any real hosted domain (staging.codicature.com, codicature.com, etc.), default to same-origin /api
-  if (!isPreviewHost()) {
-    return '/api';
+
+  // On localhost / AI Studio preview, only leave preview mode if a non-/api external PHP API URL is explicitly configured
+  if (DEFAULT_API_BASE_URL && DEFAULT_API_BASE_URL !== '/api') {
+    return {
+      baseUrl: DEFAULT_API_BASE_URL,
+      isPreview: false,
+      isPreviewHost: true,
+      source: 'env',
+      host,
+    };
   }
-  return '';
+
+  return {
+    baseUrl: '',
+    isPreview: true,
+    isPreviewHost: true,
+    source: 'preview',
+    host,
+  };
+}
+
+/**
+ * Returns the active PHP REST API base URL without trailing slash, or '' strictly on
+ * genuine local/cloud preview hosts with no PHP backend configured.
+ */
+export function getSavedApiBaseUrl() {
+  return getApiResolutionInfo().baseUrl;
 }
 
 export function setSavedApiBaseUrl(url) {

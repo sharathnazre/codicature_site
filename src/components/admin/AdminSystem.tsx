@@ -45,7 +45,7 @@ import {
   testDatabaseConnection,
   testSmtpEmail,
 } from '../../services/platformStore';
-import { getSavedApiBaseUrl, setSavedApiBaseUrl } from '../../config/api.js';
+import { getApiResolutionInfo, getSavedApiBaseUrl, setSavedApiBaseUrl } from '../../config/api.js';
 import {
   AdminConfirmModal,
   btnAccentCls,
@@ -845,29 +845,75 @@ export function HostingerSetupPanel() {
 
         {dbTest && (
           <div className={`rounded-2xl border p-4 space-y-3 text-xs ${
-            dbTest.ok && dbTest.database?.connected
+            dbTest.ok && dbTest.database?.connected && dbTest.database.schema_ready && dbTest.database.privileges_ok !== false
               ? 'bg-[#ECFDF5] border-[#10B981]/25 text-[#065F46]'
-              : 'bg-[#FEF2F2] border-[#DC2626]/20 text-[#991B1B]'
+              : dbTest.ok && dbTest.database?.connected
+                ? 'bg-[#FFFBEB] border-[#F59E0B]/30 text-[#92400E]'
+                : 'bg-[#FEF2F2] border-[#DC2626]/20 text-[#991B1B]'
           }`}>
-            <div className="flex items-center gap-2 font-bold text-sm">
-              {dbTest.ok && dbTest.database?.connected ? (
-                <CheckCircle2 className="w-4 h-4 shrink-0" />
-              ) : (
-                <AlertTriangle className="w-4 h-4 shrink-0" />
+            <div className="flex flex-wrap items-center justify-between gap-2">
+              <div className="flex items-center gap-2 font-bold text-sm">
+                {dbTest.ok && dbTest.database?.connected && dbTest.database.schema_ready && dbTest.database.privileges_ok !== false ? (
+                  <CheckCircle2 className="w-4 h-4 shrink-0" />
+                ) : (
+                  <AlertTriangle className="w-4 h-4 shrink-0" />
+                )}
+                <span>
+                  {dbTest.database?.message || dbTest.error || 'Connection not verified.'}
+                </span>
+              </div>
+              {dbTest.endpoint && (
+                <span className="font-mono text-[10px] opacity-80">
+                  {dbTest.http_status ? `HTTP ${dbTest.http_status}` : 'Network Error'} · {dbTest.endpoint}
+                </span>
               )}
-              <span>
-                {dbTest.database?.message || dbTest.error || 'Connection not verified.'}
-              </span>
             </div>
 
             {dbTest.database?.connected && (
-              <div className="grid grid-cols-2 sm:grid-cols-4 gap-3 pt-2 border-t border-current/15 font-mono text-[11px]">
+              <div className="grid grid-cols-2 sm:grid-cols-5 gap-3 pt-2 border-t border-current/15 font-mono text-[11px]">
                 <div><span className="opacity-70 block">MySQL Version</span>{dbTest.database.server_version || '—'}</div>
                 <div><span className="opacity-70 block">Charset / TZ</span>{dbTest.database.charset} · {dbTest.database.session_tz}</div>
                 <div><span className="opacity-70 block">Currency</span>{dbTest.default_currency || 'INR'}</div>
-                <div><span className="opacity-70 block">Tables Present</span>{dbTest.database.tables_count}</div>
+                <div>
+                  <span className="opacity-70 block">Tables Present</span>
+                  {dbTest.database.tables_count}
+                  {dbTest.database.required_tables_count ? ` / ${dbTest.database.required_tables_count} req.` : ''}
+                </div>
+                <div>
+                  <span className="opacity-70 block">Privileges</span>
+                  {dbTest.database.privileges_ok === true
+                    ? 'Verified'
+                    : dbTest.database.privileges_ok === false
+                      ? `Missing (${dbTest.database.missing_grants?.length || 0})`
+                      : 'Unchecked'}
+                </div>
               </div>
             )}
+
+            {dbTest.database?.connected && (dbTest.database.missing_tables_count || 0) > 0 && (
+              <div className="pt-2 border-t border-current/15 space-y-2">
+                <div className="font-semibold">
+                  Missing {dbTest.database.missing_tables_count} required table(s)
+                  {dbTest.database.missing_tables?.length
+                    ? `: ${dbTest.database.missing_tables.slice(0, 12).join(', ')}${dbTest.database.missing_tables.length > 12 ? ` (+${dbTest.database.missing_tables.length - 12} more)` : ''}`
+                    : '.'}
+                </div>
+                {dbTest.database.auto_install_ready && (
+                  <a
+                    href="/install"
+                    className="inline-flex items-center gap-1.5 rounded-full bg-[#123B5D] text-white px-3.5 py-1.5 text-xs font-semibold hover:bg-[#0D2B45] transition"
+                  >
+                    Open Authorized Auto-Install Wizard (/install)
+                  </a>
+                )}
+              </div>
+            )}
+
+            {dbTest.database?.privileges_ok === false && dbTest.database.missing_grants?.length ? (
+              <div className="pt-2 border-t border-current/15 font-mono text-[11px]">
+                Missing grants: {dbTest.database.missing_grants.join(', ')}
+              </div>
+            ) : null}
 
             {dbTest.requirements && (
               <div className="flex flex-wrap gap-2 pt-2 border-t border-current/15 text-[11px]">
@@ -878,7 +924,13 @@ export function HostingerSetupPanel() {
                   ['openssl', dbTest.requirements.ext_openssl],
                   ['fileinfo', dbTest.requirements.ext_fileinfo],
                   ['uploads writable', dbTest.requirements.uploads_writable],
-                  ['.env configured', dbTest.requirements.env_configured],
+                  ['.env DB keys', dbTest.requirements.env_configured],
+                  [
+                    dbTest.requirements.env_file_found
+                      ? `.env (${dbTest.requirements.env_file_location || 'found'})`
+                      : '.env missing',
+                    Boolean(dbTest.requirements.env_file_found),
+                  ],
                 ].map(([label, ok]) => (
                   <span
                     key={String(label)}
@@ -1179,15 +1231,51 @@ export function HostingerSetupPanel() {
             type="button"
             onClick={() => {
               setSavedApiBaseUrl(apiUrl);
-              setNotice({ type: 'success', text: apiUrl ? `API endpoint set to ${apiUrl}` : 'Using automatic same-origin /api detection (or local preview).' });
+              const resolved = getApiResolutionInfo();
+              setNotice({
+                type: 'success',
+                text: resolved.isPreview
+                  ? 'Reset to automatic preview detection (no live PHP API on this local host).'
+                  : `Active API endpoint set to ${resolved.baseUrl} (source: ${resolved.source}).`,
+              });
             }}
             className={btnPrimaryCls}
           >
             Save Endpoint
           </button>
+          <button
+            type="button"
+            onClick={() => {
+              setSavedApiBaseUrl('');
+              setApiUrl('');
+              const resolved = getApiResolutionInfo();
+              setNotice({
+                type: 'success',
+                text: resolved.isPreview
+                  ? 'Cleared override (running on preview host).'
+                  : `Cleared override — using ${resolved.baseUrl} automatically.`,
+              });
+            }}
+            className={btnSecondaryCls}
+          >
+            Reset to Auto
+          </button>
         </div>
         <p className="text-xs text-[#6E6E73]">
-          Current mode: <strong className="text-[#123B5D]">{getSavedApiBaseUrl() ? `Live MySQL API (${getSavedApiBaseUrl()})` : 'Local Preview Mode'}</strong> · Production `.sql` files are blocked from direct HTTP download by `.htaccess` for security; import `public/codicature_schema.sql` directly via phpMyAdmin or `/api/install.php`.
+          {(() => {
+            const resolved = getApiResolutionInfo();
+            return (
+              <>
+                Current mode:{' '}
+                <strong className="text-[#123B5D]">
+                  {resolved.isPreview
+                    ? `Preview Host (${resolved.host || 'localhost'})`
+                    : `Live PHP API (${resolved.baseUrl} · ${resolved.source})`}
+                </strong>{' '}
+                · Production `.sql` files are blocked from direct HTTP download by `.htaccess` for security; run `/install` or import `codicature_schema.sql` via phpMyAdmin.
+              </>
+            );
+          })()}
         </p>
       </div>
 
