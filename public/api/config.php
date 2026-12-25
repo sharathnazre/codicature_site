@@ -5,7 +5,8 @@ require_once __DIR__ . '/env.php';
 
 /**
  * codiCature Environment-Driven Configuration
- * Configure values in .env (recommended outside public_html).
+ * Zero hardcoded credentials or tokens — all secrets come from server-side environment
+ * variables or a `.env` file placed outside `public_html`.
  * Direct HTTP access to this file is blocked by /api/.htaccess.
  */
 
@@ -20,13 +21,46 @@ if ($rawOrigins !== '') {
         }
     }
 }
-if (!in_array($appUrl, $origins, true)) {
+if ($appUrl !== '' && !in_array($appUrl, $origins, true)) {
     $origins[] = $appUrl;
 }
-$wwwVariant = preg_replace('#^(https?://)(?!www\.)#i', '$1www.', $appUrl);
-if ($wwwVariant && $wwwVariant !== $appUrl && !in_array($wwwVariant, $origins, true)) {
-    $origins[] = $wwwVariant;
+if ($appUrl !== '') {
+    $wwwVariant = preg_replace('#^(https?://)(?!www\.)#i', '$1www.', $appUrl);
+    if ($wwwVariant && $wwwVariant !== $appUrl && !in_array($wwwVariant, $origins, true)) {
+        $origins[] = $wwwVariant;
+    }
 }
+
+$smtpHost = envValue('SMTP_HOST', '');
+$smtpPort = (int)envValue('SMTP_PORT', '587');
+$smtpEncEnv = strtolower(envValue('SMTP_ENCRYPTION', ''));
+if ($smtpEncEnv === '') {
+    // Infer standard TLS mode from port when not explicitly provided
+    $smtpEncEnv = ($smtpPort === 465) ? 'ssl' : 'tls';
+}
+$smtpUser = envValue('SMTP_USER', '');
+$smtpPass = envValue('SMTP_PASS', '');
+$smtpExplicitEnabled = envValue('SMTP_ENABLED', '');
+$smtpEnabled = $smtpExplicitEnabled !== ''
+    ? strtolower($smtpExplicitEnabled) === 'true'
+    : ($smtpHost !== '' && $smtpUser !== '' && $smtpPass !== '');
+
+// WhatsApp remains strictly disabled unless explicitly enabled AND valid Meta credentials exist
+$waAccountId = envValue('WA_BUSINESS_ACCOUNT_ID', '');
+$waPhoneId = envValue('WA_PHONE_NUMBER_ID', '');
+$waToken = envValue('WA_TOKEN', '');
+$waRequested = strtolower(envValue('WA_ENABLED', 'false')) === 'true';
+$waHasValidCreds = ($waPhoneId !== '' && $waToken !== '');
+$waEnabled = $waRequested && $waHasValidCreds;
+
+// Clamp TOKEN_TTL_HOURS safely between 1 and 720 hours (30 days)
+$tokenTtlHours = max(1, min(720, (int)envValue('TOKEN_TTL_HOURS', '24')));
+
+// Resolve BACKUP_DIR outside public_html (never allows web-accessible directory)
+$publicRoot = realpath(dirname(__DIR__)) ?: dirname(__DIR__);
+$configuredBackupDir = rtrim(envValue('BACKUP_DIR', ''), '/\\');
+$defaultBackupDir = rtrim(dirname(__DIR__, 2), '/\\') . '/codicature_backups';
+$backupDir = $configuredBackupDir !== '' ? $configuredBackupDir : $defaultBackupDir;
 
 return [
     'app_env'          => envValue('APP_ENV', 'production'),
@@ -36,53 +70,52 @@ return [
 
     'db' => [
         'engine'  => strtolower(envValue('DB_ENGINE', 'mysql')),
-        'host'    => envValue('DB_HOST', envValue('CODICATURE_DB_HOST', 'localhost')),
-        'port'    => (int)envValue('DB_PORT', envValue('CODICATURE_DB_PORT', '3306')),
+        'host'    => envValue('DB_HOST', envValue('CODICATURE_DB_HOST', '')),
+        'port'    => max(1, min(65535, (int)envValue('DB_PORT', envValue('CODICATURE_DB_PORT', '3306')))),
         'name'    => envValue('DB_NAME', envValue('CODICATURE_DB_NAME', '')),
         'user'    => envValue('DB_USER', envValue('CODICATURE_DB_USER', '')),
         'pass'    => envValue('DB_PASS', envValue('CODICATURE_DB_PASS', '')),
-        'charset' => envValue('DB_CHARSET', 'utf8mb4'),
+        'charset' => preg_replace('/[^a-zA-Z0-9_]/', '', envValue('DB_CHARSET', 'utf8mb4')) ?: 'utf8mb4',
     ],
 
     // Dynamic exact origin allowlist (never '*' for authenticated APIs)
     'allowed_origins' => $origins,
 
-    // Token lifetime in hours
-    'token_ttl_hours' => max(1, (int)envValue('TOKEN_TTL_HOURS', '24')),
+    // Session & Security Tokens (server-side only — never returned to browser!)
+    'token_ttl_hours' => $tokenTtlHours,
+    'install_token'   => envValue('INSTALL_TOKEN', ''),
+    'cron_secret'     => envValue('CRON_SECRET', envValue('CODICATURE_CRON_SECRET', '')),
 
-    // Optional one-time installer protection token (set in .env for production)
-    'install_token' => envValue('INSTALL_TOKEN', ''),
-
-    // Optional secret for HTTP-triggered cron; leave blank to enforce CLI-only cron
-    'cron_secret' => envValue('CRON_SECRET', envValue('CODICATURE_CRON_SECRET', '')),
-
-    // Outbound SMTP email config (server-side only — never returned to browser)
+    // Outbound SMTP email config (server-side only — supports port 465 SSL & port 587 STARTTLS)
     'smtp' => [
-        'enabled'      => strtolower(envValue('SMTP_ENABLED', 'false')) === 'true',
-        'host'         => envValue('SMTP_HOST', ''),
-        'port'         => (int)envValue('SMTP_PORT', '587'),
-        'encryption'   => envValue('SMTP_ENCRYPTION', 'tls'),
-        'user'         => envValue('SMTP_USER', ''),
-        'pass'         => envValue('SMTP_PASS', ''),
-        'from_name'    => envValue('SMTP_FROM_NAME', 'codiCature'),
-        'from_email'   => envValue('SMTP_FROM_EMAIL', 'info@codicature.com'),
+        'enabled'    => $smtpEnabled,
+        'host'       => $smtpHost,
+        'port'       => $smtpPort > 0 ? $smtpPort : 587,
+        'encryption' => in_array($smtpEncEnv, ['ssl', 'tls', 'none'], true) ? $smtpEncEnv : 'tls',
+        'user'       => $smtpUser,
+        'pass'       => $smtpPass,
+        'from_name'  => envValue('SMTP_FROM_NAME', 'codiCature'),
+        'from_email' => envValue('SMTP_FROM_EMAIL', $smtpUser),
     ],
 
-    // Meta WhatsApp Business Cloud API (server-side only — never returned to browser)
+    // Meta WhatsApp Business Cloud API (strictly disabled until valid Meta credentials exist)
     'whatsapp' => [
-        'enabled'            => strtolower(envValue('WA_ENABLED', 'false')) === 'true',
-        'business_account_id'=> envValue('WA_BUSINESS_ACCOUNT_ID', ''),
-        'phone_number_id'    => envValue('WA_PHONE_NUMBER_ID', ''),
-        'token'              => envValue('WA_TOKEN', ''),
-        'webhook_verify'     => envValue('WA_WEBHOOK_VERIFY_TOKEN', ''),
+        'enabled'             => $waEnabled,
+        'requested'           => $waRequested,
+        'has_valid_creds'     => $waHasValidCreds,
+        'business_account_id' => $waAccountId,
+        'phone_number_id'     => $waPhoneId,
+        'token'               => $waToken,
+        'webhook_verify'      => envValue('WA_WEBHOOK_VERIFY_TOKEN', ''),
     ],
 
     // Upload rules
     'upload' => [
         'max_bytes' => max(1024 * 1024, (int)envValue('UPLOAD_MAX_BYTES', (string)(10 * 1024 * 1024))),
-        'dir'       => dirname(__DIR__) . '/uploads',
+        'dir'       => $publicRoot . '/uploads',
     ],
 
-    // Initial backup storage (defaults outside public_html when writable)
-    'backup_dir' => envValue('BACKUP_DIR', dirname(__DIR__, 2) . '/codicature_backups'),
+    // Private backup storage (must reside outside public_html)
+    'backup_dir'  => $backupDir,
+    'public_root' => $publicRoot,
 ];

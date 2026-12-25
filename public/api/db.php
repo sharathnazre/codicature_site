@@ -16,8 +16,8 @@ function getDb(): PDO
 
     $config = require __DIR__ . '/config.php';
     $db = $config['db'];
-    if ($db['name'] === '' || $db['user'] === '') {
-        throw new RuntimeException('Database environment variables (DB_NAME, DB_USER) are not configured.');
+    if ($db['host'] === '' || $db['name'] === '' || $db['user'] === '') {
+        throw new RuntimeException('Database environment variables (DB_HOST, DB_NAME, DB_USER) are not configured.');
     }
 
     $tz = $config['timezone'] ?? 'Asia/Kolkata';

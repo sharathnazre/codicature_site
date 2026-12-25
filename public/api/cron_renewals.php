@@ -18,6 +18,7 @@ declare(strict_types=1);
 require_once __DIR__ . '/env.php';
 require_once __DIR__ . '/db.php';
 require_once __DIR__ . '/auth_helper.php';
+require_once __DIR__ . '/smtp_mailer.php';
 
 $isCli = PHP_SAPI === 'cli';
 $config = require __DIR__ . '/config.php';
@@ -39,23 +40,16 @@ $today = new DateTime('today');
 $windows = [60, 30, 15, 7, 3, 1, 0];
 $loggedCount = 0;
 $emailedCount = 0;
+$failedEmailCount = 0;
 $skippedDup = 0;
 
-function sendConfiguredEmail(array $smtp, string $to, string $subject, string $body): bool
+function sendConfiguredEmail(array $smtp, string $to, string $subject, string $body): array
 {
-    if (empty($smtp['enabled']) || !filter_var($to, FILTER_VALIDATE_EMAIL)) {
-        return false;
+    if (empty($smtp['enabled'])) {
+        return ['ok' => false, 'skipped' => true, 'error' => ''];
     }
-    $fromEmail = (string)($smtp['from_email'] ?? 'info@codicature.com');
-    $fromName = (string)($smtp['from_name'] ?? 'codiCature');
-    $headers = [
-        'MIME-Version: 1.0',
-        'Content-Type: text/plain; charset=UTF-8',
-        'From: ' . $fromName . ' <' . $fromEmail . '>',
-        'Reply-To: ' . $fromEmail,
-        'X-Mailer: codiCature-Enterprise',
-    ];
-    return @mail($to, $subject, $body, implode("\r\n", $headers));
+    $res = sendSmtpEmail($smtp, $to, $subject, $body);
+    return ['ok' => $res['ok'], 'skipped' => false, 'error' => $res['error']];
 }
 
 try {
@@ -124,19 +118,23 @@ try {
             continue;
         }
 
-        $sent = sendConfiguredEmail($config['smtp'] ?? [], $internalRecipient, $subject, $message);
+        $mailRes = sendConfiguredEmail($config['smtp'] ?? [], $internalRecipient, $subject, $message);
+        $sent = !empty($mailRes['ok']);
+        $logStatus = $sent ? 'Sent' : (!empty($mailRes['skipped']) ? 'Logged' : 'Failed');
         $insertLog->execute([
-            ':ch' => $sent ? 'email' : 'in_app',
+            ':ch' => !empty($mailRes['skipped']) ? 'in_app' : 'email',
             ':rec' => $internalRecipient,
             ':subj' => $subject,
             ':msg' => $message,
             ':evt' => 'renewal_' . $windowLabel,
-            ':st' => $sent ? 'Sent' : 'Logged',
-            ':err' => '',
+            ':st' => $logStatus,
+            ':err' => substr((string)($mailRes['error'] ?? ''), 0, 250),
         ]);
         $loggedCount++;
         if ($sent) {
             $emailedCount++;
+        } elseif (empty($mailRes['skipped'])) {
+            $failedEmailCount++;
         }
     }
 
@@ -146,6 +144,7 @@ try {
         'subscriptions_scanned' => count($subscriptions),
         'notifications_logged' => $loggedCount,
         'emails_sent' => $emailedCount,
+        'emails_failed' => $failedEmailCount,
         'duplicates_skipped' => $skippedDup,
         'ran_at' => date('Y-m-d H:i:s T'),
     ];

@@ -16,6 +16,10 @@ import {
   AlertTriangle,
   Loader2,
   RefreshCw,
+  Server,
+  Lock,
+  FolderLock,
+  Clock,
 } from 'lucide-react';
 import {
   BackupRecord,
@@ -25,9 +29,11 @@ import {
   InvoiceTemplate,
 } from '../../types/enterprise';
 import {
+  AdminDiagnosticsResult,
   DbTestResult,
   deleteRedirect,
   deleteUserAccount,
+  fetchAdminDiagnostics,
   listRedirects,
   listUsers,
   mutateEnterpriseState,
@@ -37,6 +43,7 @@ import {
   saveUserAccount,
   SeoRedirect,
   testDatabaseConnection,
+  testSmtpEmail,
 } from '../../services/platformStore';
 import { getSavedApiBaseUrl, setSavedApiBaseUrl } from '../../config/api.js';
 import {
@@ -249,7 +256,7 @@ export function IntegrationsPanel({ state }: { state: EnterpriseStoreState }) {
             <div><label className={labelCls}>Sender Email</label><input className={inputCls} value={smtp.senderEmail} onChange={(e) => mutateEnterpriseState((d) => { d.integrations.smtp.senderEmail = e.target.value; })} /></div>
           </div>
           <div className="rounded-xl bg-[#F5F5F7]/70 p-3 text-xs text-[#6E6E73]">
-            SMTP Password Status: <strong className="text-[#1D1D1F]">{smtp.hasPasswordConfigured ? 'Configured on Server' : 'Not configured (set SMTP_PASS in Hostinger /api/config.php)'}</strong>
+            SMTP Password Status: <strong className="text-[#1D1D1F]">{smtp.hasPasswordConfigured ? 'Configured on Server' : 'Not configured (set SMTP_PASS in your server .env file)'}</strong>
           </div>
         </div>
 
@@ -270,7 +277,7 @@ export function IntegrationsPanel({ state }: { state: EnterpriseStoreState }) {
             </label>
           </div>
           <div className="rounded-xl bg-[#F5F5F7]/70 p-3 text-xs text-[#6E6E73]">
-            Access Token Status: <strong className="text-[#1D1D1F]">{whatsapp.hasTokenConfigured ? 'Configured on Server' : 'Not configured (set WA_TOKEN in Hostinger /api/config.php)'}</strong>
+            Access Token Status: <strong className="text-[#1D1D1F]">{whatsapp.hasTokenConfigured ? 'Configured on Server' : 'Not configured (set WA_TOKEN in your server .env file)'}</strong>
           </div>
         </div>
       </div>
@@ -721,6 +728,12 @@ export function HostingerSetupPanel() {
   const [notice, setNotice] = useState<{ type: 'success' | 'error'; text: string } | null>(null);
   const [dbTest, setDbTest] = useState<DbTestResult | null>(null);
   const [testingDb, setTestingDb] = useState(false);
+  const [diag, setDiag] = useState<AdminDiagnosticsResult | null>(null);
+  const [loadingDiag, setLoadingDiag] = useState(false);
+  const [diagError, setDiagError] = useState('');
+  const [smtpTo, setSmtpTo] = useState('');
+  const [testingSmtp, setTestingSmtp] = useState(false);
+  const [smtpResult, setSmtpResult] = useState<{ ok: boolean; stage: string; transport: string; error: string } | null>(null);
 
   const runDbTest = async () => {
     setTestingDb(true);
@@ -730,6 +743,41 @@ export function HostingerSetupPanel() {
       setDbTest({ ok: false, error: 'Database connectivity check failed.' });
     } finally {
       setTestingDb(false);
+    }
+  };
+
+  const runDiagnostics = async () => {
+    setLoadingDiag(true);
+    setDiagError('');
+    try {
+      setDiag(await fetchAdminDiagnostics());
+    } catch (err) {
+      setDiag(null);
+      setDiagError(err instanceof Error ? err.message : 'Unable to fetch server diagnostics.');
+    } finally {
+      setLoadingDiag(false);
+    }
+  };
+
+  const runSmtpTest = async () => {
+    const recipient = smtpTo.trim();
+    if (!recipient) {
+      setSmtpResult({ ok: false, stage: 'config', transport: '', error: 'Enter a recipient email address first.' });
+      return;
+    }
+    setTestingSmtp(true);
+    setSmtpResult(null);
+    try {
+      setSmtpResult(await testSmtpEmail(recipient));
+    } catch (err) {
+      setSmtpResult({
+        ok: false,
+        stage: 'request',
+        transport: '',
+        error: err instanceof Error ? err.message : 'Unable to execute SMTP test.',
+      });
+    } finally {
+      setTestingSmtp(false);
     }
   };
 
@@ -766,6 +814,7 @@ export function HostingerSetupPanel() {
     { name: 'Migration 002 (Workspace + 301 Redirects)', file: '/migrations/002_workspace_store_and_seo_redirects.sql' },
     { name: 'Initial Installer API (/api/install.php)', file: '/api/install.php' },
     { name: 'DB Connection Test API (/api/db_test.php)', file: '/api/db_test.php' },
+    { name: 'Protected Diagnostics API (/api/diagnostics.php)', file: '/api/diagnostics.php' },
     { name: 'Unified PHP REST API (/api/platform.php)', file: '/api/platform.php' },
   ];
 
@@ -844,6 +893,241 @@ export function HostingerSetupPanel() {
             )}
           </div>
         )}
+      </div>
+
+      {/* Protected Configuration Diagnostics & Live SMTP Test (Masked Values Only) */}
+      <div className={`${cardCls} p-5 space-y-5`}>
+        <div className="flex flex-wrap items-center justify-between gap-3">
+          <div>
+            <h3 className="text-base font-bold text-[#1D1D1F] flex items-center gap-2">
+              <ShieldCheck className="w-4 h-4 text-[#007AFF]" /> Configuration Diagnostics & SMTP Test
+            </h3>
+            <p className="text-xs text-[#6E6E73] mt-0.5">
+              Protected administrator health check showing masked configuration status and live checks for Environment, MySQL, SMTP, Security, Backups, PHP, and Cron.
+            </p>
+          </div>
+          <button type="button" disabled={loadingDiag} onClick={runDiagnostics} className={btnPrimaryCls}>
+            {loadingDiag ? <Loader2 className="w-4 h-4 animate-spin" /> : <RefreshCw className="w-4 h-4" />}
+            {loadingDiag ? 'Checking…' : 'Run Full Diagnostics'}
+          </button>
+        </div>
+
+        {diagError && (
+          <div className="rounded-xl border border-[#DC2626]/20 bg-[#FEF2F2] px-4 py-3 text-xs text-[#991B1B] flex items-start gap-2">
+            <AlertTriangle className="w-4 h-4 shrink-0 mt-0.5" />
+            <span>{diagError}</span>
+          </div>
+        )}
+
+        {diag && (
+          <div className="space-y-4">
+            <div className="text-[11px] font-mono text-[#6E6E73]">
+              Checked at {new Date(diag.checked_at).toLocaleString('en-IN')} · Runtime values are strictly masked server-side.
+            </div>
+
+            <div className="grid grid-cols-1 lg:grid-cols-2 gap-4">
+              {/* Environment */}
+              <div className="rounded-2xl border border-[#1D1D1F]/10 bg-[#F5F5F7]/50 p-4 space-y-2.5 text-xs">
+                <div className="font-bold text-[#1D1D1F] flex items-center gap-2">
+                  <Server className="w-4 h-4 text-[#007AFF]" /> Environment
+                </div>
+                <div className="grid grid-cols-2 gap-2 font-mono text-[11px]">
+                  <div><span className="text-[#6E6E73] block">Mode</span>{diag.environment.app_env}</div>
+                  <div><span className="text-[#6E6E73] block">Currency / TZ</span>{diag.environment.default_currency} · {diag.environment.timezone}</div>
+                  <div className="col-span-2"><span className="text-[#6E6E73] block">App URL</span>{diag.environment.app_url || '—'}</div>
+                  <div className="col-span-2">
+                    <span className="text-[#6E6E73] block">.env File</span>
+                    {diag.environment.env_file_found ? `Found (${diag.environment.env_file_location})` : 'Not found on server'}
+                  </div>
+                </div>
+                <div className="flex flex-wrap gap-1.5 pt-2 border-t border-[#1D1D1F]/8 text-[10px] font-mono">
+                  {Object.entries(diag.environment.sources).map(([key, src]) => (
+                    <span
+                      key={key}
+                      className={`px-2 py-0.5 rounded-full border ${
+                        src === 'unset'
+                          ? 'bg-white border-[#DC2626]/25 text-[#991B1B]'
+                          : src === 'default'
+                          ? 'bg-white border-[#D97706]/30 text-[#92400E]'
+                          : 'bg-white border-[#10B981]/30 text-[#065F46]'
+                      }`}
+                    >
+                      {key}: {src}
+                    </span>
+                  ))}
+                </div>
+              </div>
+
+              {/* Database */}
+              <div className="rounded-2xl border border-[#1D1D1F]/10 bg-[#F5F5F7]/50 p-4 space-y-2.5 text-xs">
+                <div className="font-bold text-[#1D1D1F] flex items-center justify-between gap-2">
+                  <span className="flex items-center gap-2"><Database className="w-4 h-4 text-[#007AFF]" /> MySQL Database</span>
+                  <span className={diag.database.connected ? 'text-[#065F46]' : 'text-[#991B1B]'}>
+                    {diag.database.connected ? 'Connected' : 'Disconnected'}
+                  </span>
+                </div>
+                <div className="grid grid-cols-2 gap-2 font-mono text-[11px]">
+                  <div><span className="text-[#6E6E73] block">Host : Port</span>{diag.database.host_masked}:{diag.database.port}</div>
+                  <div><span className="text-[#6E6E73] block">Password</span>{diag.database.has_password ? 'Configured' : 'Missing'}</div>
+                  <div><span className="text-[#6E6E73] block">Database</span>{diag.database.database_masked}</div>
+                  <div><span className="text-[#6E6E73] block">User</span>{diag.database.user_masked}</div>
+                  <div><span className="text-[#6E6E73] block">Version</span>{diag.database.server_version || '—'}</div>
+                  <div><span className="text-[#6E6E73] block">Tables</span>{diag.database.tables_count} {diag.database.schema_ready ? '(Complete)' : ''}</div>
+                  <div><span className="text-[#6E6E73] block">Charset</span>{diag.database.charset || '—'}</div>
+                  <div><span className="text-[#6E6E73] block">Session TZ</span>{diag.database.session_tz || '—'}</div>
+                </div>
+                <div className={`text-[11px] pt-2 border-t border-[#1D1D1F]/8 ${diag.database.connected ? 'text-[#065F46]' : 'text-[#991B1B]'}`}>
+                  {diag.database.message}
+                  {diag.database.missing_tables.length > 0 && (
+                    <span className="block font-mono mt-1 text-[#92400E]">
+                      Missing tables ({diag.database.missing_tables.length}): {diag.database.missing_tables.slice(0, 6).join(', ')}
+                      {diag.database.missing_tables.length > 6 ? '…' : ''}
+                    </span>
+                  )}
+                </div>
+              </div>
+
+              {/* Security & Integrations */}
+              <div className="rounded-2xl border border-[#1D1D1F]/10 bg-[#F5F5F7]/50 p-4 space-y-2.5 text-xs">
+                <div className="font-bold text-[#1D1D1F] flex items-center gap-2">
+                  <Lock className="w-4 h-4 text-[#007AFF]" /> Security & Integrations
+                </div>
+                <div className="grid grid-cols-2 gap-2 text-[11px]">
+                  <div><span className="text-[#6E6E73] block">INSTALL_TOKEN</span><strong className={diag.security.install_token_configured ? 'text-[#065F46]' : 'text-[#92400E]'}>{diag.security.install_token_configured ? 'Configured' : 'Not set'}</strong></div>
+                  <div><span className="text-[#6E6E73] block">CRON_SECRET</span><strong className={diag.security.cron_secret_configured ? 'text-[#065F46]' : 'text-[#6E6E73]'}>{diag.security.cron_secret_configured ? 'Configured' : 'CLI-only'}</strong></div>
+                  <div><span className="text-[#6E6E73] block">Installer State</span><strong className={diag.security.installer_locked ? 'text-[#065F46]' : 'text-[#92400E]'}>{diag.security.installer_locked ? 'Locked' : 'Unlocked'}</strong></div>
+                  <div><span className="text-[#6E6E73] block">Token TTL</span><strong className="font-mono text-[#1D1D1F]">{diag.security.token_ttl_hours}h</strong></div>
+                  <div><span className="text-[#6E6E73] block">CORS Origins</span><strong className="font-mono text-[#1D1D1F]">{diag.security.cors_origins_count}</strong></div>
+                  <div><span className="text-[#6E6E73] block">WhatsApp API</span><strong className={diag.security.whatsapp_enabled && diag.security.whatsapp_has_valid_creds ? 'text-[#065F46]' : 'text-[#6E6E73]'}>{diag.security.whatsapp_enabled && diag.security.whatsapp_has_valid_creds ? 'Active' : 'Disabled (no creds)'}</strong></div>
+                </div>
+              </div>
+
+              {/* Backup Directory */}
+              <div className="rounded-2xl border border-[#1D1D1F]/10 bg-[#F5F5F7]/50 p-4 space-y-2.5 text-xs">
+                <div className="font-bold text-[#1D1D1F] flex items-center gap-2">
+                  <FolderLock className="w-4 h-4 text-[#007AFF]" /> Backup Directory (Private Storage)
+                </div>
+                <div className="text-[11px] font-mono text-[#1D1D1F]">Target: {diag.backups.label}</div>
+                <div className="flex flex-wrap gap-1.5 text-[11px]">
+                  {[
+                    ['Configured', diag.backups.configured],
+                    ['Absolute Path', diag.backups.is_absolute],
+                    ['Outside public_html', diag.backups.outside_public],
+                    ['Exists', diag.backups.exists],
+                    ['Writable', diag.backups.writable],
+                    ['HTTP Protected', diag.backups.protected],
+                  ].map(([label, ok]) => (
+                    <span
+                      key={String(label)}
+                      className={`rounded-full px-2.5 py-0.5 font-semibold border ${
+                        ok ? 'bg-white border-[#10B981]/30 text-[#065F46]' : 'bg-white border-[#DC2626]/25 text-[#991B1B]'
+                      }`}
+                    >
+                      {ok ? '✓' : '✕'} {label}
+                    </span>
+                  ))}
+                </div>
+              </div>
+
+              {/* PHP & Hosting Extensions */}
+              <div className="rounded-2xl border border-[#1D1D1F]/10 bg-[#F5F5F7]/50 p-4 space-y-2.5 text-xs">
+                <div className="font-bold text-[#1D1D1F]">PHP Runtime & Extensions</div>
+                <div className="flex flex-wrap gap-1.5 text-[11px]">
+                  {[
+                    [`PHP ${diag.php.version}`, diag.php.version_ok],
+                    ['pdo', diag.php.ext_pdo],
+                    ['pdo_mysql', diag.php.ext_pdo_mysql],
+                    ['json', diag.php.ext_json],
+                    ['mbstring', diag.php.ext_mbstring],
+                    ['openssl', diag.php.ext_openssl],
+                    ['fileinfo', diag.php.ext_fileinfo],
+                    ['stream_socket_client', diag.php.socket_client_ok],
+                    ['uploads writable', diag.php.uploads_writable],
+                  ].map(([label, ok]) => (
+                    <span
+                      key={String(label)}
+                      className={`rounded-full px-2.5 py-0.5 font-semibold border ${
+                        ok ? 'bg-white border-[#10B981]/30 text-[#065F46]' : 'bg-white border-[#DC2626]/25 text-[#991B1B]'
+                      }`}
+                    >
+                      {ok ? '✓' : '✕'} {label}
+                    </span>
+                  ))}
+                </div>
+              </div>
+
+              {/* Cron Status */}
+              <div className="rounded-2xl border border-[#1D1D1F]/10 bg-[#F5F5F7]/50 p-4 space-y-2.5 text-xs">
+                <div className="font-bold text-[#1D1D1F] flex items-center gap-2">
+                  <Clock className="w-4 h-4 text-[#007AFF]" /> Cron Renewal Status
+                </div>
+                <div className="grid grid-cols-2 gap-2 font-mono text-[11px]">
+                  <div><span className="text-[#6E6E73] block font-sans">Last Notification</span>{diag.cron.last_notification_at ? new Date(diag.cron.last_notification_at).toLocaleString('en-IN') : 'None yet'}</div>
+                  <div><span className="text-[#6E6E73] block font-sans">Sent / Failed (7d)</span>{diag.cron.recent_sent} sent · {diag.cron.recent_failed} failed</div>
+                  <div className="col-span-2 text-[#6E6E73] font-sans">Schedule: <span className="font-mono text-[#1D1D1F]">{diag.cron.recommended_schedule}</span></div>
+                </div>
+              </div>
+            </div>
+
+            {/* SMTP Summary */}
+            <div className="rounded-2xl border border-[#1D1D1F]/10 bg-[#F5F5F7]/50 p-4 space-y-2 text-xs">
+              <div className="flex flex-wrap items-center justify-between gap-2">
+                <div className="font-bold text-[#1D1D1F] flex items-center gap-2">
+                  <Mail className="w-4 h-4 text-[#007AFF]" /> Hostinger SMTP Configuration
+                </div>
+                <span className={`font-semibold ${diag.smtp.ready ? 'text-[#065F46]' : 'text-[#92400E]'}`}>
+                  {diag.smtp.ready ? 'Ready for Authenticated Send' : diag.smtp.enabled ? 'Incomplete SMTP Credentials' : 'Disabled'}
+                </span>
+              </div>
+              <div className="grid grid-cols-2 sm:grid-cols-5 gap-2 font-mono text-[11px]">
+                <div><span className="text-[#6E6E73] block font-sans">Host</span>{diag.smtp.host_masked}</div>
+                <div><span className="text-[#6E6E73] block font-sans">Port / Mode</span>{diag.smtp.port} · {diag.smtp.encryption === 'ssl' ? 'SSL/TLS' : diag.smtp.encryption === 'tls' ? 'STARTTLS' : diag.smtp.encryption}</div>
+                <div><span className="text-[#6E6E73] block font-sans">Username</span>{diag.smtp.user_masked}</div>
+                <div><span className="text-[#6E6E73] block font-sans">Sender</span>{diag.smtp.from_masked}</div>
+                <div><span className="text-[#6E6E73] block font-sans">Password</span>{diag.smtp.has_password ? 'Configured' : 'Missing'}</div>
+              </div>
+            </div>
+          </div>
+        )}
+
+        {/* Live Authenticated SMTP Test Email */}
+        <div className="pt-4 border-t border-[#1D1D1F]/8 space-y-3">
+          <div>
+            <h4 className="text-sm font-bold text-[#1D1D1F] flex items-center gap-2">
+              <Send className="w-3.5 h-3.5 text-[#007AFF]" /> Send Live SMTP Test Email
+            </h4>
+            <p className="text-xs text-[#6E6E73]">
+              Tests real server-side SMTP authentication (port 465 SSL/TLS or port 587 STARTTLS). Never logs or returns passwords.
+            </p>
+          </div>
+          <div className="flex flex-col sm:flex-row gap-2">
+            <input
+              type="email"
+              className={inputCls}
+              placeholder="recipient@codicature.com"
+              value={smtpTo}
+              onChange={(e) => setSmtpTo(e.target.value)}
+            />
+            <button type="button" disabled={testingSmtp} onClick={runSmtpTest} className={btnSecondaryCls}>
+              {testingSmtp ? <Loader2 className="w-4 h-4 animate-spin" /> : <Mail className="w-4 h-4" />}
+              {testingSmtp ? 'Sending…' : 'Send Test Email'}
+            </button>
+          </div>
+          {smtpResult && (
+            <div className={`rounded-xl border px-4 py-2.5 text-xs flex items-start gap-2 ${
+              smtpResult.ok
+                ? 'bg-[#ECFDF5] border-[#10B981]/25 text-[#065F46]'
+                : 'bg-[#FEF2F2] border-[#DC2626]/20 text-[#991B1B]'
+            }`}>
+              {smtpResult.ok ? <CheckCircle2 className="w-4 h-4 shrink-0 mt-0.5" /> : <AlertTriangle className="w-4 h-4 shrink-0 mt-0.5" />}
+              <span>
+                {smtpResult.ok
+                  ? `Test email accepted by SMTP server (${smtpResult.transport || smtpResult.stage}).`
+                  : `SMTP test stopped at stage "${smtpResult.stage}": ${smtpResult.error || 'Unable to send email.'}`}
+              </span>
+            </div>
+          )}
+        </div>
       </div>
 
       <div className={`${cardCls} p-5 space-y-3`}>

@@ -40,7 +40,7 @@ Generated production artifacts inside `dist/`:
 - `.htaccess`, `api/.htaccess`, `uploads/.htaccess` (HTTPS, security headers, blocks `.env`/`.sql`/`.md`, disables PHP inside `/uploads/`, routes SPA + 301 redirects)
 - `codicature_schema.sql` (complete standalone MySQL installer for phpMyAdmin or `/api/install.php`)
 - `migrations/` (`002_workspace_store_and_seo_redirects.sql`, `003_service_details_installments_and_system_settings.sql`)
-- `api/` (`env.php`, `config.php`, `db.php`, `db_test.php`, `install.php`, `auth.php`, `platform.php`, `users.php`, `upload.php`, `redirects.php`, `redirect_handler.php`, `sitemap.php`, `cron_renewals.php`, `backup.php`, `migrate.php`)
+- `api/` (`env.php`, `config.php`, `db.php`, `db_test.php`, `install.php`, `diagnostics.php`, `smtp_mailer.php`, `auth.php`, `platform.php`, `users.php`, `upload.php`, `redirects.php`, `redirect_handler.php`, `sitemap.php`, `cron_renewals.php`, `backup.php`, `migrate.php`)
 - `robots.txt`
 
 > **Note:** Starter template packages in `package.json` (`@google/genai`, `express`, `dotenv`, `@types/express`) are never bundled into `dist/` and are not needed on Hostinger.
@@ -83,7 +83,13 @@ UPLOAD_MAX_BYTES=10485760
 BACKUP_DIR=/home/u732498060/codicature_backups
 ```
 
-> **Note:** If you deploy to `staging.codicature.com` first, set `APP_ENV=staging`, `APP_URL=https://staging.codicature.com`, `ALLOWED_ORIGINS=https://staging.codicature.com`, and `SMTP_ENABLED=false` inside staging's `.env`.
+> **Important — Google AI Studio Secrets do NOT transfer to Hostinger.** Any environment variables or Secrets configured in Google AI Studio only apply inside the AI Studio cloud workspace and are never exported into `dist/` or copied to your Hostinger account. You **must** create `/home/u732498060/domains/codicature.com/.env` directly on Hostinger (outside `public_html`, `chmod 600`).
+>
+> **SMTP options on Hostinger:**
+> - Implicit SSL/TLS: `SMTP_PORT=465` and `SMTP_ENCRYPTION=ssl`
+> - STARTTLS: `SMTP_PORT=587` and `SMTP_ENCRYPTION=tls`
+>
+> **Staging note:** When deploying to `staging.codicature.com`, set `APP_ENV=staging`, `APP_URL=https://staging.codicature.com`, `ALLOWED_ORIGINS=https://staging.codicature.com`, and `SMTP_ENABLED=false` inside staging's `.env`.
 
 ---
 
@@ -118,22 +124,29 @@ BACKUP_DIR=/home/u732498060/codicature_backups
 
 ---
 
-## Step 5 — Verify Live MySQL Connectivity
+## Step 5 — Verify Live MySQL, SMTP, Backups & Cron (Diagnostics)
 
-Inside **Admin → Hostinger Setup**, click **Test Connection** (calls `/api/db_test.php`). It verifies:
-- Real MySQL connectivity (`SELECT 1`), server version, `utf8mb4` charset, `+05:30` session timezone, `INR` currency, and table count.
-- PHP version & required extensions.
-- **Never** displays DB host, username, password, or DSN.
+Inside **Admin → Hostinger Setup**:
+1. Click **Test Connection** (calls `/api/db_test.php`) to verify live MySQL connectivity, version, `utf8mb4`, `+05:30` timezone, `INR`, and required PHP extensions.
+2. Click **Run Full Diagnostics** (protected admin-only `/api/diagnostics.php`) to verify masked configuration status for:
+   - Environment file discovery & variable sources (`os` / `server` / `env` / `default` / `unset`)
+   - Database tables & schema readiness
+   - SMTP readiness, `INSTALL_TOKEN` / `CRON_SECRET`, installer lock state, WhatsApp disabled-until-creds gate
+   - `BACKUP_DIR` confinement outside `public_html`, write permissions, and `.htaccess` protection
+   - PHP runtime & extensions (`pdo`, `pdo_mysql`, `json`, `mbstring`, `openssl`, `fileinfo`, `stream_socket_client`, writable `uploads/`)
+   - Cron renewal notification stats
+3. Enter a mailbox under **Send Live SMTP Test Email** and click **Send Test Email** to confirm real authenticated SMTP delivery (`465 SSL/TLS` or `587 STARTTLS`).
+4. **Never** exposes DB passwords, SMTP passwords, tokens, DSNs, or raw private paths.
 
 ---
 
 ## Step 6 — Cron Jobs & Automated Backups (hPanel → Advanced → Cron Jobs)
 
-1. **Daily renewal alerts (09:00 IST / 03:30 UTC):**
+1. **Daily renewal alerts (09:00 IST / 03:30 UTC) — sends via authenticated SMTP (`smtp_mailer.php`):**
    ```bash
    /usr/bin/php /home/u732498060/domains/codicature.com/public_html/api/cron_renewals.php >/dev/null 2>&1
    ```
-   *(Ensure SPF/DKIM/DMARC are configured for `codicature.com` in hPanel so PHP `mail()` delivers cleanly.)*
+   *(Ensure SPF/DKIM/DMARC are configured for `codicature.com` in hPanel and `SMTP_ENABLED=true` in `.env`. Keep `CRON_SECRET` blank for CLI-only cron execution.)*
 2. **Nightly MySQL backup (outside `public_html`, 30-day retention):**
    ```bash
    mysqldump -h srv1493.hstgr.io -P 3306 -u u732498060_codisite -p'YOUR_DB_PASS' u732498060_codisite | gzip > /home/u732498060/codicature_backups/cc_$(date +\%F).sql.gz && find /home/u732498060/codicature_backups/ -name 'cc_*.sql.gz' -mtime +30 -delete

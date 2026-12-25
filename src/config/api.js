@@ -69,6 +69,7 @@ export const API_CONFIG = {
     auth: '/auth.php',
     dbTest: '/db_test.php',
     install: '/install.php',
+    diagnostics: '/diagnostics.php',
     platform: '/platform.php',
     upload: '/upload.php',
     redirects: '/redirects.php',

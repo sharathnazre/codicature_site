@@ -9,7 +9,12 @@ import {
 } from '../types/enterprise';
 import { createInitialEnterpriseState } from '../data/cmsDefaults';
 import { todayISO } from '../utils/formatters';
-import { getSavedApiBaseUrl } from '../config/api.js';
+import { API_CONFIG, getSavedApiBaseUrl } from '../config/api.js';
+
+function apiEndpoint(key: keyof typeof API_CONFIG.endpoints): string {
+  const baseUrl = getSavedApiBaseUrl();
+  return baseUrl ? `${baseUrl}${API_CONFIG.endpoints[key]}` : '';
+}
 
 const STORE_KEY = 'codicature_enterprise_v2';
 const PREVIEW_USERS_KEY = 'codicature_enterprise_users_v2';
@@ -141,13 +146,22 @@ export async function hydratePublicFromApi(): Promise<void> {
   const baseUrl = getSavedApiBaseUrl();
   if (!baseUrl) return;
   try {
-    const res = await fetch(`${baseUrl}/platform.php?scope=public`, {
+    const res = await fetch(`${apiEndpoint('platform')}?scope=public`, {
       method: 'GET',
       cache: 'no-store',
     });
-    if (!res.ok) return;
+    if (!res.ok) {
+      syncState = 'error';
+      syncError = `MySQL public API returned HTTP ${res.status}.`;
+      emitChange();
+      return;
+    }
     const json = await res.json();
-    if (!json.initialized || !json.data) return;
+    if (!json.initialized || !json.data) {
+      syncState = 'idle';
+      emitChange();
+      return;
+    }
 
     const base = getEnterpriseState();
     const d = json.data;
@@ -169,9 +183,13 @@ export async function hydratePublicFromApi(): Promise<void> {
     cachedState = merged;
     applyThemeTokens(merged.theme);
     syncState = 'saved';
+    syncError = '';
     emitChange();
   } catch {
-    // Keep clean shell gracefully if API is temporarily unreachable
+    // Do not silently switch to mock/localStorage in live mode — surface sync error in admin
+    syncState = 'error';
+    syncError = 'Unable to reach MySQL PHP API.';
+    emitChange();
   }
 }
 
@@ -185,7 +203,7 @@ export async function hydrateAdminFromApi(): Promise<void> {
   syncError = '';
   emitChange();
   try {
-    const res = await fetch(`${baseUrl}/platform.php?scope=admin`, {
+    const res = await fetch(`${apiEndpoint('platform')}?scope=admin`, {
       method: 'GET',
       headers: { Authorization: `Bearer ${memoryToken}` },
       cache: 'no-store',
@@ -198,7 +216,7 @@ export async function hydrateAdminFromApi(): Promise<void> {
     if (!json.initialized || !json.data) {
       // First-time DB initialization: seed clean starter structure once into MySQL
       const starter = createInitialEnterpriseState();
-      const seedRes = await fetch(`${baseUrl}/platform.php?action=bootstrap_seed`, {
+      const seedRes = await fetch(`${apiEndpoint('platform')}?action=bootstrap_seed`, {
         method: 'POST',
         headers: {
           'Content-Type': 'application/json',
@@ -237,7 +255,7 @@ async function flushRemoteSave(): Promise<void> {
   emitChange();
 
   try {
-    const res = await fetch(`${baseUrl}/platform.php?scope=admin`, {
+    const res = await fetch(`${apiEndpoint('platform')}?scope=admin`, {
       method: 'PUT',
       headers: {
         'Content-Type': 'application/json',
@@ -447,12 +465,129 @@ export async function testDatabaseConnection(): Promise<DbTestResult> {
   if (memoryToken) {
     headers.Authorization = `Bearer ${memoryToken}`;
   }
-  const res = await fetch(`${baseUrl}/db_test.php`, { headers, cache: 'no-store' });
+  const res = await fetch(apiEndpoint('dbTest'), { headers, cache: 'no-store' });
   const data = await res.json().catch(() => null);
   if (!data) {
     return { ok: false, error: 'Database test endpoint returned an unexpected response. Confirm /api/db_test.php is uploaded.' };
   }
   return data as DbTestResult;
+}
+
+export interface AdminDiagnosticsResult {
+  ok: boolean;
+  checked_at: string;
+  environment: {
+    app_env: string;
+    app_url: string;
+    timezone: string;
+    default_currency: string;
+    env_file_found: boolean;
+    env_file_location: string;
+    sources: Record<string, string>;
+  };
+  database: {
+    connected: boolean;
+    host_masked: string;
+    port: number;
+    database_masked: string;
+    user_masked: string;
+    has_password: boolean;
+    server_version: string | null;
+    charset: string | null;
+    session_tz: string | null;
+    tables_count: number;
+    missing_tables: string[];
+    schema_ready: boolean;
+    message: string;
+  };
+  smtp: {
+    enabled: boolean;
+    host_masked: string;
+    port: number;
+    encryption: string;
+    user_masked: string;
+    from_masked: string;
+    has_password: boolean;
+    ready: boolean;
+  };
+  security: {
+    install_token_configured: boolean;
+    cron_secret_configured: boolean;
+    token_ttl_hours: number;
+    installer_locked: boolean;
+    whatsapp_enabled: boolean;
+    whatsapp_has_valid_creds: boolean;
+    cors_origins_count: number;
+  };
+  backups: {
+    configured: boolean;
+    is_absolute: boolean;
+    outside_public: boolean;
+    exists: boolean;
+    writable: boolean;
+    protected: boolean;
+    label: string;
+  };
+  php: {
+    version: string;
+    version_ok: boolean;
+    ext_pdo: boolean;
+    ext_pdo_mysql: boolean;
+    ext_json: boolean;
+    ext_mbstring: boolean;
+    ext_openssl: boolean;
+    ext_fileinfo: boolean;
+    socket_client_ok: boolean;
+    uploads_writable: boolean;
+  };
+  cron: {
+    cron_secret_configured: boolean;
+    last_notification_at: string | null;
+    recent_sent: number;
+    recent_failed: number;
+    recommended_schedule: string;
+  };
+}
+
+export async function fetchAdminDiagnostics(): Promise<AdminDiagnosticsResult> {
+  const endpoint = apiEndpoint('diagnostics');
+  if (!endpoint || !memoryToken) {
+    throw new Error('Diagnostics require an active authenticated session against the live PHP/MySQL API.');
+  }
+  const res = await fetch(endpoint, {
+    headers: { Authorization: `Bearer ${memoryToken}` },
+    cache: 'no-store',
+  });
+  const data = await res.json().catch(() => ({}));
+  if (!res.ok) {
+    throw new Error(data.error || 'Unable to fetch server diagnostics.');
+  }
+  return data as AdminDiagnosticsResult;
+}
+
+export async function testSmtpEmail(to: string): Promise<{ ok: boolean; stage: string; transport: string; error: string }> {
+  const endpoint = apiEndpoint('diagnostics');
+  if (!endpoint || !memoryToken) {
+    throw new Error('SMTP test requires an active authenticated session against the live PHP API.');
+  }
+  const res = await fetch(`${endpoint}?action=test_smtp`, {
+    method: 'POST',
+    headers: {
+      'Content-Type': 'application/json',
+      Authorization: `Bearer ${memoryToken}`,
+    },
+    body: JSON.stringify({ to }),
+  });
+  const data = await res.json().catch(() => ({}));
+  if (res.status === 401 || res.status === 403 || res.status === 400) {
+    throw new Error(data.error || 'Unable to run SMTP test.');
+  }
+  return {
+    ok: Boolean(data.ok),
+    stage: String(data.stage || 'unknown'),
+    transport: String(data.transport || ''),
+    error: String(data.error || ''),
+  };
 }
 
 export async function checkApiAuthStatus(): Promise<ApiAuthStatus> {
@@ -468,7 +603,7 @@ export async function checkApiAuthStatus(): Promise<ApiAuthStatus> {
     };
   }
   try {
-    const res = await fetch(`${baseUrl}/auth.php?action=status`, { cache: 'no-store' });
+    const res = await fetch(`${apiEndpoint('auth')}?action=status`, { cache: 'no-store' });
     if (!res.ok) {
       return {
         isLive: true,
@@ -521,7 +656,7 @@ export async function runInitialInstall(payload: {
     headers['X-Install-Token'] = payload.install_token.trim();
   }
   const starter = createInitialEnterpriseState();
-  const res = await fetch(`${baseUrl}/install.php?action=install`, {
+  const res = await fetch(`${apiEndpoint('install')}?action=install`, {
     method: 'POST',
     headers,
     body: JSON.stringify({
@@ -551,7 +686,7 @@ export async function setupFirstAdmin(payload: {
 }): Promise<void> {
   const baseUrl = getSavedApiBaseUrl();
   if (!baseUrl) throw new Error('Setup wizard requires a live MySQL PHP API connection.');
-  const res = await fetch(`${baseUrl}/auth.php?action=setup`, {
+  const res = await fetch(`${apiEndpoint('auth')}?action=setup`, {
     method: 'POST',
     headers: { 'Content-Type': 'application/json' },
     body: JSON.stringify(payload),
@@ -565,7 +700,7 @@ export async function loginAdmin(username: string, password: string): Promise<En
   const baseUrl = getSavedApiBaseUrl();
 
   if (baseUrl) {
-    const res = await fetch(`${baseUrl}/auth.php?action=login`, {
+    const res = await fetch(`${apiEndpoint('auth')}?action=login`, {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({ username: cleanUser, password }),
@@ -622,7 +757,7 @@ export async function loginAdmin(username: string, password: string): Promise<En
 export async function changeMyPassword(newPassword: string, currentPassword = ''): Promise<void> {
   const baseUrl = getSavedApiBaseUrl();
   if (baseUrl && memoryToken) {
-    const res = await fetch(`${baseUrl}/auth.php?action=change_password`, {
+    const res = await fetch(`${apiEndpoint('auth')}?action=change_password`, {
       method: 'POST',
       headers: {
         'Content-Type': 'application/json',
@@ -653,7 +788,7 @@ export async function changeMyPassword(newPassword: string, currentPassword = ''
 export function logoutAdmin(): void {
   const baseUrl = getSavedApiBaseUrl();
   if (baseUrl && memoryToken) {
-    fetch(`${baseUrl}/auth.php?action=logout`, {
+    fetch(`${apiEndpoint('auth')}?action=logout`, {
       method: 'POST',
       headers: { Authorization: `Bearer ${memoryToken}` },
     }).catch(() => undefined);
@@ -670,7 +805,7 @@ export function logoutAdmin(): void {
 export async function listUsers(): Promise<EnterpriseUser[]> {
   const baseUrl = getSavedApiBaseUrl();
   if (baseUrl && memoryToken) {
-    const res = await fetch(`${baseUrl}/users.php`, {
+    const res = await fetch(apiEndpoint('users'), {
       headers: { Authorization: `Bearer ${memoryToken}` },
       cache: 'no-store',
     });
@@ -695,7 +830,7 @@ export async function saveUserAccount(payload: {
 }): Promise<void> {
   const baseUrl = getSavedApiBaseUrl();
   if (baseUrl && memoryToken) {
-    const res = await fetch(`${baseUrl}/users.php`, {
+    const res = await fetch(apiEndpoint('users'), {
       method: payload.id ? 'PUT' : 'POST',
       headers: {
         'Content-Type': 'application/json',
@@ -770,7 +905,7 @@ export async function saveUserAccount(payload: {
 export async function deleteUserAccount(id: number): Promise<void> {
   const baseUrl = getSavedApiBaseUrl();
   if (baseUrl && memoryToken) {
-    const res = await fetch(`${baseUrl}/users.php?id=${encodeURIComponent(String(id))}`, {
+    const res = await fetch(`${apiEndpoint('users')}?id=${encodeURIComponent(String(id))}`, {
       method: 'DELETE',
       headers: { Authorization: `Bearer ${memoryToken}` },
     });
@@ -794,7 +929,7 @@ export async function uploadMediaFile(file: File, category = 'Services', title =
     form.append('category', category);
     form.append('title', title || file.name.replace(/\.[^.]+$/, ''));
     form.append('alt_text', title || file.name);
-    const res = await fetch(`${baseUrl}/upload.php`, {
+    const res = await fetch(apiEndpoint('upload'), {
       method: 'POST',
       headers: { Authorization: `Bearer ${memoryToken}` },
       body: form,
@@ -834,7 +969,7 @@ const PREVIEW_REDIR_KEY = 'codicature_seo_redirects_preview';
 export async function listRedirects(): Promise<SeoRedirect[]> {
   const baseUrl = getSavedApiBaseUrl();
   if (baseUrl && memoryToken) {
-    const res = await fetch(`${baseUrl}/redirects.php`, {
+    const res = await fetch(apiEndpoint('redirects'), {
       headers: { Authorization: `Bearer ${memoryToken}` },
       cache: 'no-store',
     });
@@ -853,7 +988,7 @@ export async function listRedirects(): Promise<SeoRedirect[]> {
 export async function saveRedirect(payload: Omit<SeoRedirect, 'id' | 'hit_count'> & { id?: number }): Promise<void> {
   const baseUrl = getSavedApiBaseUrl();
   if (baseUrl && memoryToken) {
-    const res = await fetch(`${baseUrl}/redirects.php`, {
+    const res = await fetch(apiEndpoint('redirects'), {
       method: payload.id ? 'PUT' : 'POST',
       headers: {
         'Content-Type': 'application/json',
@@ -879,7 +1014,7 @@ export async function saveRedirect(payload: Omit<SeoRedirect, 'id' | 'hit_count'
 export async function deleteRedirect(id: number): Promise<void> {
   const baseUrl = getSavedApiBaseUrl();
   if (baseUrl && memoryToken) {
-    const res = await fetch(`${baseUrl}/redirects.php?id=${encodeURIComponent(String(id))}`, {
+    const res = await fetch(`${apiEndpoint('redirects')}?id=${encodeURIComponent(String(id))}`, {
       method: 'DELETE',
       headers: { Authorization: `Bearer ${memoryToken}` },
     });
@@ -907,7 +1042,7 @@ export async function submitWebsiteEnquiry(payload: {
   }
   const baseUrl = getSavedApiBaseUrl();
   if (baseUrl) {
-    const res = await fetch(`${baseUrl}/platform.php?action=enquiry`, {
+    const res = await fetch(`${apiEndpoint('platform')}?action=enquiry`, {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify(payload),

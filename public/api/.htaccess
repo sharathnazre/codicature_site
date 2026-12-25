@@ -8,7 +8,7 @@
 </IfModule>
 
 # Block direct HTTP access to internal helper / credential / env files
-<FilesMatch "^(env|config|db|cors|auth_helper)\.php$|\.(env|sql|md|log|bak)$">
+<FilesMatch "^(env|config|db|cors|auth_helper|smtp_mailer)\.php$|\.(env|sql|md|log|bak)$">
   Require all denied
 </FilesMatch>
 

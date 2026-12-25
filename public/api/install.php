@@ -57,6 +57,15 @@ try {
     $requiresToken = (string)($config['install_token'] ?? '') !== '';
 
     if ($method === 'GET' && $action === 'status') {
+        if ($state['is_installed']) {
+            sendJson([
+                'ok'           => true,
+                'db_connected' => true,
+                'is_installed' => true,
+                'locked'       => true,
+            ]);
+        }
+
         $tablesCount = (int)$pdo->query(
             'SELECT COUNT(*) FROM information_schema.tables WHERE table_schema = DATABASE()'
         )->fetchColumn();
@@ -64,7 +73,8 @@ try {
         sendJson([
             'ok'                     => true,
             'db_connected'           => true,
-            'is_installed'           => $state['is_installed'],
+            'is_installed'           => false,
+            'locked'                 => false,
             'has_users'              => $state['has_users'],
             'tables_count'           => $tablesCount,
             'schema_ready'           => dbTableExists($pdo, 'users') && dbTableExists($pdo, 'workspace_store') && dbTableExists($pdo, 'system_install_state'),
