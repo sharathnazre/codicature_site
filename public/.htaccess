@@ -1,8 +1,12 @@
 # codiCature Production Apache / LiteSpeed Rules (Hostinger Business Hosting)
-# Works identically on staging.codicature.com and codicature.com (zero hardcoded URLs!)
+# Works identically on codicature.com and any custom domain (zero hardcoded URLs!)
 
 Options -Indexes
 RewriteEngine On
+RewriteBase /
+
+# Allow ACME / SSL certificate validation checks
+RewriteRule ^\.well-known/ - [L]
 
 # Force HTTPS when not on localhost
 RewriteCond %{HTTPS} !=on
@@ -19,30 +23,34 @@ RewriteRule ^ https://%{HTTP_HOST}%{REQUEST_URI} [L,R=301]
 # Block direct access to /migrations and /deploy directories
 RewriteRule ^(migrations|deploy)(/|$) - [F,L]
 
+# Allow direct execution of /api/* PHP endpoints (never rewrite API calls to SPA)
+RewriteCond %{REQUEST_URI} ^/api/
+RewriteRule ^ - [L]
+
 # Dynamic XML sitemap served by PHP from MySQL
 RewriteRule ^sitemap\.xml$ /api/sitemap.php [L]
 
-# Allow direct execution of /api/* PHP endpoints
-RewriteCond %{REQUEST_URI} ^/api/
-RewriteRule ^ - [L]
+# Serve /install and /admin React SPA routes directly without requiring PHP or MySQL
+RewriteRule ^(install|admin)(/.*)?$ index.html [L,E=NOINDEX:1]
 
 # Serve existing static assets (JS, CSS, images, uploads, fonts, robots.txt) directly
 RewriteCond %{REQUEST_FILENAME} -f [OR]
 RewriteCond %{REQUEST_FILENAME} -d
 RewriteRule ^ - [L]
 
-# Route all other paths through redirect_handler.php:
+# Route all other public paths through redirect_handler.php:
 #  1) Checks MySQL seo_redirects for configurable HTTP 301/302 WordPress URL preservation
-#  2) Sends X-Robots-Tag: noindex, nofollow for /admin
-#  3) Falls back to compiled React SPA index.html
+#  2) Falls back cleanly to compiled React SPA index.html even before DB initialization
 RewriteRule ^ /api/redirect_handler.php [L]
 
-# Security Headers
+# Security Headers & noindex for /install and /admin
 <IfModule mod_headers.c>
   Header set X-Content-Type-Options "nosniff"
   Header set X-Frame-Options "SAMEORIGIN"
   Header set Referrer-Policy "strict-origin-when-cross-origin"
   Header set Permissions-Policy "geolocation=(), microphone=(), camera=()"
+  Header set X-Robots-Tag "noindex, nofollow" env=NOINDEX
+  Header set X-Robots-Tag "noindex, nofollow" env=REDIRECT_NOINDEX
 </IfModule>
 
 # Long-term immutable cache for hashed Vite build assets

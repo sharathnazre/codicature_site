@@ -499,6 +499,14 @@ if ($action === 'install') {
         $cronSecret = bin2hex(random_bytes(24));
         $waVerifyToken = bin2hex(random_bytes(20));
         $backupDir = rtrim(dirname(__DIR__, 2), '/\\') . '/codicature_backups';
+        $existingBackupDir = trim((string)($config['backup_dir'] ?? ''));
+        if ($existingBackupDir !== '') {
+            $pubNorm = rtrim(str_replace('\\', '/', realpath(dirname(__DIR__)) ?: dirname(__DIR__)), '/') . '/';
+            $bkpNorm = rtrim(str_replace('\\', '/', realpath($existingBackupDir) ?: $existingBackupDir), '/') . '/';
+            if (str_starts_with($existingBackupDir, '/') && !str_starts_with($bkpNorm, $pubNorm)) {
+                $backupDir = $existingBackupDir;
+            }
+        }
         @mkdir($backupDir, 0700, true);
         @file_put_contents($backupDir . '/.htaccess', "Options -Indexes\nRequire all denied\n");
         $docsDir = rtrim(dirname(__DIR__, 2), '/\\') . '/codicature_private_docs';
@@ -508,8 +516,37 @@ if ($action === 'install') {
         $wwwOrigin = preg_replace('#^(https?://)(?!www\.)#i', '$1www.', $appUrl) ?: $appUrl;
         $allowedOrigins = $wwwOrigin !== $appUrl ? "{$appUrl},{$wwwOrigin}" : $appUrl;
 
+        // Preserve any existing custom entries (e.g., DB_SOCKET) from the private .env file
+        $existingEnvPairs = [];
+        $envMeta = envLoaderMeta();
+        if (!empty($envMeta['file_found']) && !empty($envMeta['file_path']) && is_file((string)$envMeta['file_path']) && is_readable((string)$envMeta['file_path'])) {
+            $lines = @file((string)$envMeta['file_path'], FILE_IGNORE_NEW_LINES | FILE_SKIP_EMPTY_LINES);
+            if (is_array($lines)) {
+                foreach ($lines as $rawLine) {
+                    $line = trim($rawLine);
+                    if ($line === '' || str_starts_with($line, '#')) {
+                        continue;
+                    }
+                    $eqPos = strpos($line, '=');
+                    if ($eqPos === false) {
+                        continue;
+                    }
+                    $ek = trim(substr($line, 0, $eqPos));
+                    $ev = trim(substr($line, $eqPos + 1));
+                    if ($ek !== '' && preg_match('/^[A-Z0-9_]+$/i', $ek)) {
+                        if ((str_starts_with($ev, '"') && str_ends_with($ev, '"') && strlen($ev) >= 2) ||
+                            (str_starts_with($ev, "'") && str_ends_with($ev, "'") && strlen($ev) >= 2)) {
+                            $ev = substr($ev, 1, -1);
+                            $ev = str_replace(['\"', '\\\\'], ['"', '\\'], $ev);
+                        }
+                        $existingEnvPairs[$ek] = $ev;
+                    }
+                }
+            }
+        }
+
         // Write private .env strictly outside public_html (chmod 0600), clearing INSTALL_TOKEN permanently
-        $envPairs = [
+        $envPairs = array_merge($existingEnvPairs, [
             'APP_ENV'                 => 'production',
             'APP_URL'                 => $appUrl,
             'APP_SECRET'              => $appSecret,
@@ -542,7 +579,7 @@ if ($action === 'install') {
             'UPLOAD_MAX_BYTES'        => '20971520',
             'BACKUP_DIR'              => $backupDir,
             'VITE_API_BASE_URL'       => '/api',
-        ];
+        ]);
         $envWrite = writePrivateEnvFile($envPairs);
         if (!$envWrite['ok']) {
             $pdo->rollBack();

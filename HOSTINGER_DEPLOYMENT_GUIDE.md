@@ -61,6 +61,8 @@ Whenever you push to `main`, **GitHub Actions** (`.github/workflows/deploy-produ
    - **Install Path:** your target `public_html` directory *(only when ready to deploy to the site root — keep your WordPress backup safe first)*.
 3. Click **Create / Deploy**. *(Optionally enable Auto-Deployment webhook in Hostinger so future pushes to `production` pull automatically.)*
 
+> **If `/install` or `/admin` returns 404 (and `/public/api/install.php` responds):** Hostinger deployed the raw `main` source branch instead of the compiled `production` branch. Confirm the **Build & Publish Production Branch** GitHub Action is green, switch the Hostinger Git branch to **`production`**, and redeploy so `index.html`, `.htaccess`, `assets/`, and `/api/` live directly at the web root.
+
 ---
 
 ## Step 3 — Set One-Time `INSTALL_TOKEN` (Private `.env` Outside `public_html`)

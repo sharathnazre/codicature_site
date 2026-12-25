@@ -19,6 +19,8 @@ jobs:
     steps:
       - name: Checkout source (main)
         uses: actions/checkout@v4
+        with:
+          persist-credentials: false
 
       - name: Setup Bun
         uses: oven-sh/setup-bun@v2
@@ -86,38 +88,59 @@ jobs:
             fi
           done
 
-          # Block accidental leakage of env files, private keys, or node_modules into production branch
+          grep -q 'id="root"' dist/index.html || { echo "dist/index.html missing React root mount" >&2; exit 1; }
+          grep -q '/assets/' dist/index.html || { echo "dist/index.html missing compiled /assets/ bundle reference" >&2; exit 1; }
+
           if find dist -maxdepth 4 \( -name '.env' -o -name '.env.*' -o -name '*.pem' -o -name '*.key' -o -name 'node_modules' \) | grep -q .; then
             echo "Forbidden secret/dev file detected inside dist/!" >&2
             find dist -maxdepth 4 \( -name '.env' -o -name '.env.*' -o -name '*.pem' -o -name '*.key' -o -name 'node_modules' \)
             exit 1
           fi
 
-      - name: Publish clean artifacts to production branch
+      - name: Publish clean compiled dist/ root to production branch
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
           set -euo pipefail
           STAGE_DIR="$(mktemp -d)"
           cp -a dist/. "$STAGE_DIR/"
 
-          # Ensure Hostinger Git redeploys never overwrite private .env or user uploads
-          cat > "$STAGE_DIR/.gitignore" <<'EOF'
-          .env
-          .env.*
-          uploads/*
-          !uploads/.htaccess
-          EOF
+          # Remove non-runtime markdown documentation from published web root
+          rm -f "$STAGE_DIR/ER_DIAGRAM.md" "$STAGE_DIR/api/README.md"
 
-          # Keep uploads directory present on clean deploys with execution blocked
+          # Keep uploads directory present with PHP/script execution blocked
           mkdir -p "$STAGE_DIR/uploads"
           if [ -f "public/uploads/.htaccess" ]; then
             cp "public/uploads/.htaccess" "$STAGE_DIR/uploads/.htaccess"
           fi
+
+          # Protect private .env and user uploads during Hostinger Git redeploys
+          printf '.env\n.env.*\nuploads/*\n!uploads/.htaccess\n' > "$STAGE_DIR/.gitignore"
+
+          # Double-check dotfiles and /api/ root layout before committing
+          test -f "$STAGE_DIR/index.html"
+          test -f "$STAGE_DIR/.htaccess"
+          test -f "$STAGE_DIR/api/install.php"
+          test -f "$STAGE_DIR/api/.htaccess"
+          test -f "$STAGE_DIR/uploads/.htaccess"
+          test ! -d "$STAGE_DIR/public"
 
           cd "$STAGE_DIR"
           git init -b production
           git config user.name "github-actions[bot]"
           git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
           git add -A
+          git add -f .htaccess api/.htaccess uploads/.htaccess
           git commit -m "chore(release): build production from ${GITHUB_SHA::7}"
-          git remote add origin "https://x-access-token:${{ secrets.GITHUB_TOKEN }}@github.com/${{ github.repository }}.git"
+          LOCAL_SHA="$(git rev-parse HEAD)"
+
+          REMOTE_URL="https://x-access-token:${GITHUB_TOKEN}@github.com/${GITHUB_REPOSITORY}.git"
+          git remote add origin "$REMOTE_URL"
           git push --force origin production
+
+          REMOTE_SHA="$(git ls-remote origin refs/heads/production | awk '{print $1}')"
+          if [ "$LOCAL_SHA" != "$REMOTE_SHA" ]; then
+            echo "Production branch push verification failed: expected $LOCAL_SHA, got ${REMOTE_SHA:-EMPTY}" >&2
+            exit 1
+          fi
+          echo "Verified production branch published at commit $REMOTE_SHA"
