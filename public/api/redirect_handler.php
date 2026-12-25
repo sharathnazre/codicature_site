@@ -15,13 +15,15 @@ $requestUri = (string)($_SERVER['REQUEST_URI'] ?? '/');
 $rawPath = (string)(parse_url($requestUri, PHP_URL_PATH) ?: '/');
 $normalizedPath = strlen($rawPath) > 1 ? rtrim($rawPath, '/') : '/';
 
-// Never expose private admin routes to search engines
-if ($normalizedPath === '/admin' || str_starts_with($normalizedPath, '/admin/')) {
+// Never expose private admin or installer routes to search engines
+$isPrivateRoute = $normalizedPath === '/admin' || str_starts_with($normalizedPath, '/admin/')
+    || $normalizedPath === '/install' || str_starts_with($normalizedPath, '/install/');
+if ($isPrivateRoute) {
     header('X-Robots-Tag: noindex, nofollow');
 }
 
 // Check configurable 301/302 redirects in MySQL before serving SPA
-if ($normalizedPath !== '/' && $normalizedPath !== '/admin' && !str_starts_with($normalizedPath, '/admin/')) {
+if ($normalizedPath !== '/' && !$isPrivateRoute) {
     try {
         require_once __DIR__ . '/db.php';
         $pdo = getDb();

@@ -1,8 +1,7 @@
 #!/usr/bin/env bash
 # =============================================================================
-# codiCature Automated Hostinger Deployment Wrapper
-# Usage (via SSH on Hostinger Business Hosting):
-#   bash deploy/hostinger_deploy.sh /home/u732498060/domains/codicature.com/public_html
+# codiCature Safe Hostinger Deployment Helper (preserves .env, uploads & backups)
+# Usage: bash deploy/hostinger_deploy.sh /home/u732498060/domains/codicature.com/public_html
 # =============================================================================
 set -euo pipefail
 
@@ -18,10 +17,15 @@ if [[ -z "$PHP_BIN" ]]; then
   exit 1
 fi
 
-echo "==> Step 1: Pre-flight environment & database check"
+if [[ ! -d "$PUBLIC_DIR/api" ]]; then
+  echo "[FAIL] Public API directory not found at $PUBLIC_DIR/api" >&2
+  exit 1
+fi
+
+echo "==> Step 1: Pre-flight environment, privilege & database check"
 "$PHP_BIN" "$SCRIPT_DIR/deploy.php" --public-dir="$PUBLIC_DIR" --check
 
-echo "==> Step 2: Backup, schema initialization & pending migrations"
-"$PHP_BIN" "$SCRIPT_DIR/deploy.php" --public-dir="$PUBLIC_DIR" --install --verify
+echo "==> Step 2: Validated backup & pending non-destructive migrations"
+"$PHP_BIN" "$SCRIPT_DIR/deploy.php" --public-dir="$PUBLIC_DIR" --migrate --verify
 
-echo "==> Deployment complete and verified."
+echo "==> Deployment verified. Existing .env, uploads, client records, and backups were preserved."

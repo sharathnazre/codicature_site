@@ -32,10 +32,9 @@ if ($appUrl !== '') {
 }
 
 $smtpHost = envValue('SMTP_HOST', '');
-$smtpPort = (int)envValue('SMTP_PORT', '587');
+$smtpPort = (int)envValue('SMTP_PORT', '465');
 $smtpEncEnv = strtolower(envValue('SMTP_ENCRYPTION', ''));
 if ($smtpEncEnv === '') {
-    // Infer standard TLS mode from port when not explicitly provided
     $smtpEncEnv = ($smtpPort === 465) ? 'ssl' : 'tls';
 }
 $smtpUser = envValue('SMTP_USER', '');
@@ -53,8 +52,11 @@ $waRequested = strtolower(envValue('WA_ENABLED', 'false')) === 'true';
 $waHasValidCreds = ($waPhoneId !== '' && $waToken !== '');
 $waEnabled = $waRequested && $waHasValidCreds;
 
-// Clamp TOKEN_TTL_HOURS safely between 1 and 720 hours (30 days)
-$tokenTtlHours = max(1, min(720, (int)envValue('TOKEN_TTL_HOURS', '24')));
+// Default session lifetime: 8 hours (clamped safely between 1 and 720 hours)
+$tokenTtlHours = max(1, min(720, (int)envValue('TOKEN_TTL_HOURS', '8')));
+
+// Default upload size limit: 20 MB (20971520 bytes)
+$uploadMaxBytes = max(1024 * 1024, (int)envValue('UPLOAD_MAX_BYTES', '20971520'));
 
 // Resolve BACKUP_DIR outside public_html (never allows web-accessible directory)
 $publicRoot = realpath(dirname(__DIR__)) ?: dirname(__DIR__);
@@ -65,6 +67,7 @@ $backupDir = $configuredBackupDir !== '' ? $configuredBackupDir : $defaultBackup
 return [
     'app_env'          => envValue('APP_ENV', 'production'),
     'app_url'          => $appUrl,
+    'app_secret'       => envValue('APP_SECRET', ''),
     'timezone'         => envValue('APP_TIMEZONE', 'Asia/Kolkata'),
     'default_currency' => strtoupper(envValue('DEFAULT_CURRENCY', 'INR')),
 
@@ -86,12 +89,12 @@ return [
     'install_token'   => envValue('INSTALL_TOKEN', ''),
     'cron_secret'     => envValue('CRON_SECRET', envValue('CODICATURE_CRON_SECRET', '')),
 
-    // Outbound SMTP email config (server-side only — supports port 465 SSL & port 587 STARTTLS)
+    // Outbound SMTP email config (server-side only — defaults to Hostinger 465 SSL)
     'smtp' => [
         'enabled'    => $smtpEnabled,
         'host'       => $smtpHost,
-        'port'       => $smtpPort > 0 ? $smtpPort : 587,
-        'encryption' => in_array($smtpEncEnv, ['ssl', 'tls', 'none'], true) ? $smtpEncEnv : 'tls',
+        'port'       => $smtpPort > 0 ? $smtpPort : 465,
+        'encryption' => in_array($smtpEncEnv, ['ssl', 'tls', 'none'], true) ? $smtpEncEnv : 'ssl',
         'user'       => $smtpUser,
         'pass'       => $smtpPass,
         'from_name'  => envValue('SMTP_FROM_NAME', 'codiCature'),
@@ -109,13 +112,14 @@ return [
         'webhook_verify'      => envValue('WA_WEBHOOK_VERIFY_TOKEN', ''),
     ],
 
-    // Upload rules
+    // Upload rules (20 MB default)
     'upload' => [
-        'max_bytes' => max(1024 * 1024, (int)envValue('UPLOAD_MAX_BYTES', (string)(10 * 1024 * 1024))),
+        'max_bytes' => $uploadMaxBytes,
         'dir'       => $publicRoot . '/uploads',
     ],
 
-    // Private backup storage (must reside outside public_html)
-    'backup_dir'  => $backupDir,
-    'public_root' => $publicRoot,
+    // Private backup & documents storage (must reside outside public_html)
+    'backup_dir'        => $backupDir,
+    'private_docs_dir'  => rtrim(dirname(__DIR__, 2), '/\\') . '/codicature_private_docs',
+    'public_root'       => $publicRoot,
 ];

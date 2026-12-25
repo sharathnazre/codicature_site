@@ -149,12 +149,13 @@ try {
 
     $mig = inspectMigrationStatus($pdo, dirname(__DIR__) . '/migrations');
     $migrationsDiag = [
-        'schema_version' => $mig['schema_version'],
-        'applied_count'  => $mig['applied_count'],
-        'failed_count'   => $mig['failed_count'],
-        'pending_count'  => $mig['pending_count'],
-        'pending'        => $mig['pending'],
-        'failed'         => array_map(fn($r) => ['filename' => $r['filename'] ?? '', 'error' => $r['error_message'] ?? ''], $mig['failed']),
+        'schema_version'      => $mig['schema_version'],
+        'applied_count'       => $mig['applied_count'],
+        'failed_count'        => $mig['failed_count'],
+        'pending_count'       => $mig['pending_count'],
+        'pending'             => $mig['pending'],
+        'checksum_mismatches' => $mig['checksum_mismatches'] ?? [],
+        'failed'              => array_map(fn($r) => ['filename' => $r['filename'] ?? '', 'error' => $r['error_message'] ?? ''], $mig['failed']),
     ];
 
     if (in_array('system_install_state', $tableSet, true)) {

@@ -21,10 +21,11 @@ declare(strict_types=1);
 function &envLoaderMeta(): array
 {
     static $meta = [
-        'loaded'        => false,
-        'file_found'    => false,
-        'file_location' => 'none', // outside_public_html | public_html | api | none
-        'keys_from_file'=> [],
+        'loaded'         => false,
+        'file_found'     => false,
+        'file_location'  => 'none', // outside_public_html | public_html | api | none
+        'file_path'      => '',
+        'keys_from_file' => [],
     ];
     return $meta;
 }
@@ -53,6 +54,7 @@ function loadEnvFile(): void
         }
         $meta['file_found'] = true;
         $meta['file_location'] = $locationLabel;
+        $meta['file_path'] = $path;
 
         foreach ($lines as $rawLine) {
             $line = trim($rawLine);
@@ -74,6 +76,7 @@ function loadEnvFile(): void
             if ((str_starts_with($val, '"') && str_ends_with($val, '"') && strlen($val) >= 2) ||
                 (str_starts_with($val, "'") && str_ends_with($val, "'") && strlen($val) >= 2)) {
                 $val = substr($val, 1, -1);
+                $val = str_replace(['\"', '\\\\'], ['"', '\\'], $val);
             }
             // Real OS / server environment variables always take precedence over .env file
             $existingEnv = $_ENV[$key] ?? null;
@@ -96,7 +99,6 @@ function loadEnvFile(): void
 
 /**
  * Retrieve a server-side environment variable across $_ENV, $_SERVER, getenv(), and .env.
- * Configured non-empty values always take precedence over $default.
  */
 function envValue(string $key, string $default = ''): string
 {
@@ -149,6 +151,71 @@ function envSource(string $key): string
 }
 
 /**
+ * Safely quote a .env value so special characters never break parsing.
+ */
+function formatEnvValue(string $value): string
+{
+    $escaped = str_replace(['\\', '"', "\r", "\n"], ['\\\\', '\\"', '', ''], $value);
+    if ($value === '' || preg_match('/[\s#"\'=$`]/', $value) === 1) {
+        return '"' . $escaped . '"';
+    }
+    return $escaped;
+}
+
+/**
+ * Atomically write a private .env file strictly outside public_html (chmod 0600).
+ * Never echoes secrets or raw paths in HTTP responses.
+ *
+ * @param array<string,string> $pairs
+ * @return array{ok:bool, location:string, error:string}
+ */
+function writePrivateEnvFile(array $pairs, string $targetPath = ''): array
+{
+    $publicRoot = realpath(dirname(__DIR__)) ?: dirname(__DIR__);
+    $resolvedTarget = $targetPath !== '' ? $targetPath : (dirname(__DIR__, 2) . '/.env');
+    $targetDir = dirname($resolvedTarget);
+
+    $realPub = rtrim(str_replace('\\', '/', $publicRoot), '/') . '/';
+    $realDir = realpath($targetDir);
+    if ($realDir === false) {
+        @mkdir($targetDir, 0750, true);
+        $realDir = realpath($targetDir);
+    }
+    if ($realDir === false) {
+        return ['ok' => false, 'location' => 'none', 'error' => 'Private parent directory is not available for .env creation.'];
+    }
+    $normDir = rtrim(str_replace('\\', '/', $realDir), '/') . '/';
+    if (str_starts_with($normDir, $realPub)) {
+        return ['ok' => false, 'location' => 'blocked_inside_public_html', 'error' => 'Refusing to write .env inside public_html.'];
+    }
+
+    $lines = [
+        '# codiCature Private Production Environment — KEEP OUTSIDE public_html (chmod 600)',
+        '# Generated: ' . date('c'),
+    ];
+    foreach ($pairs as $k => $v) {
+        if (!preg_match('/^[A-Z0-9_]+$/i', (string)$k)) {
+            continue;
+        }
+        $lines[] = $k . '=' . formatEnvValue((string)$v);
+    }
+    $content = implode("\n", $lines) . "\n";
+
+    $tmpPath = $realDir . '/.env.tmp.' . bin2hex(random_bytes(4));
+    if (@file_put_contents($tmpPath, $content, LOCK_EX) === false) {
+        return ['ok' => false, 'location' => 'outside_public_html', 'error' => 'Unable to write private .env file. Check parent directory permissions.'];
+    }
+    @chmod($tmpPath, 0600);
+    if (!@rename($tmpPath, $resolvedTarget)) {
+        @unlink($tmpPath);
+        return ['ok' => false, 'location' => 'outside_public_html', 'error' => 'Unable to finalize private .env file.'];
+    }
+    @chmod($resolvedTarget, 0600);
+
+    return ['ok' => true, 'location' => 'outside_public_html', 'error' => ''];
+}
+
+/**
  * Mask sensitive values safely for administrator diagnostics (never leaks secret).
  */
 function maskValue(string $val, int $visibleStart = 2, int $visibleEnd = 2): string
@@ -165,7 +232,6 @@ function maskValue(string $val, int $visibleStart = 2, int $visibleEnd = 2): str
 
 /**
  * Derive current base URL dynamically without hardcoded domains.
- * Works identically on staging.codicature.com, codicature.com, or localhost.
  */
 function resolveAppUrl(): string
 {

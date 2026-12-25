@@ -16,6 +16,7 @@ import {
   TechnologiesPage,
 } from './components/public/PublicPages';
 import { EnterpriseAdmin } from './components/admin/EnterpriseAdmin';
+import { InstallWizard } from './components/install/InstallWizard';
 
 interface ParsedRoute {
   pathname: string;
@@ -56,6 +57,9 @@ export function App() {
   const [storeState, setStoreState] = useState(() => getEnterpriseState());
 
   useEffect(() => {
+    if (window.location.pathname === '/install' || window.location.pathname.startsWith('/install/')) {
+      return;
+    }
     hydratePublicFromApi().catch(() => undefined);
     return subscribeStore(() => {
       setStoreState(getEnterpriseState());
@@ -79,13 +83,14 @@ export function App() {
   }, []);
 
   const isAdmin = route.pathname === '/admin' || route.pathname.startsWith('/admin/');
+  const isInstall = route.pathname === '/install' || route.pathname.startsWith('/install/');
   const adminModule = isAdmin ? route.pathname.split('/')[2] || 'dashboard' : undefined;
 
   const matchedPage = useMemo(() => {
-    if (isAdmin) return null;
+    if (isAdmin || isInstall) return null;
     const slug = route.pathname === '/' ? 'home' : route.pathname.slice(1);
     return storeState.pages.find((p) => p.slug === slug && p.status === 'published') || null;
-  }, [isAdmin, route.pathname, storeState.pages]);
+  }, [isAdmin, isInstall, route.pathname, storeState.pages]);
 
   const matchedService = useMemo(() => {
     if (!route.pathname.startsWith('/services/')) return null;
@@ -107,8 +112,13 @@ export function App() {
     return storeState.blogPosts.find((b) => b.slug === slug && b.status === 'published') || null;
   }, [route.pathname, storeState.blogPosts]);
 
-  // Dynamic SEO title, description, and noindex enforcement on /admin
+  // Dynamic SEO title, description, and noindex enforcement on /admin and /install
   useEffect(() => {
+    if (isInstall) {
+      document.title = `Setup Wizard — ${storeState.company.brandName}`;
+      setRobotsMeta('noindex, nofollow');
+      return;
+    }
     if (isAdmin) {
       document.title = `Administration Console — ${storeState.company.brandName}`;
       setRobotsMeta('noindex, nofollow');
@@ -142,7 +152,11 @@ export function App() {
     } else {
       document.title = `${storeState.company.brandName} — ${storeState.company.tagline}`;
     }
-  }, [isAdmin, matchedPage, matchedService, matchedProject, matchedPost, route.pathname, storeState.company]);
+  }, [isAdmin, isInstall, matchedPage, matchedService, matchedProject, matchedPost, route.pathname, storeState.company]);
+
+  if (isInstall) {
+    return <InstallWizard onNavigate={navigate} />;
+  }
 
   if (isAdmin) {
     return (

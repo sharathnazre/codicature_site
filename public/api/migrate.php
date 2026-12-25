@@ -6,14 +6,11 @@ declare(strict_types=1);
  *
  * Run via Hostinger SSH / CLI:
  *   /usr/bin/php /home/u732498060/domains/codicature.com/public_html/api/migrate.php
- *   Optional flags:
- *     --status             Check applied, failed & pending migrations without applying
- *     --allow-destructive  Explicitly permit destructive SQL (DROP/TRUNCATE/DELETE/DROP COLUMN)
- *     --skip-backup        Skip pre-migration backup (not recommended in production)
+ *   Flags: --status | --allow-destructive | --retry-failed
  *
- * Or via authenticated Super Admin HTTP request:
+ * Or via authenticated Super Admin HTTP request (never unrestricted public requests):
  *   GET  /api/migrate.php?action=status
- *   POST /api/migrate.php  { "allow_destructive": false }
+ *   POST /api/migrate.php  { "allow_destructive": false, "retry_failed": false }
  */
 
 require_once __DIR__ . '/env.php';
@@ -28,7 +25,7 @@ if ($isCli) {
     $args = $argv ?? [];
     $statusOnly = in_array('--status', $args, true);
     $allowDestructive = in_array('--allow-destructive', $args, true);
-    $createBackup = !in_array('--skip-backup', $args, true);
+    $retryFailed = in_array('--retry-failed', $args, true);
     $actorName = 'cli_deploy';
 } else {
     require_once __DIR__ . '/cors.php';
@@ -41,7 +38,7 @@ if ($isCli) {
     $statusOnly = ($method === 'GET' && ($action === '' || $action === 'status'));
     $body = $method === 'POST' ? getJsonBody() : [];
     $allowDestructive = !empty($body['allow_destructive']);
-    $createBackup = !array_key_exists('create_backup', $body) || !empty($body['create_backup']);
+    $retryFailed = !empty($body['retry_failed']);
     if (!$statusOnly && $method !== 'POST') {
         sendJson(['error' => 'Method not allowed.'], 405);
     }
@@ -67,7 +64,8 @@ if ($statusOnly) {
     sendJson(['ok' => true, 'migrations' => $status]);
 }
 
-$result = runPendingMigrations($pdo, $config, $migrationsDir, $actorName, $allowDestructive, $createBackup);
+// Always create & validate a private pre-migration backup on existing databases
+$result = runPendingMigrations($pdo, $config, $migrationsDir, $actorName, $allowDestructive, true, $retryFailed);
 
 if ($isCli) {
     echo json_encode($result, JSON_PRETTY_PRINT) . PHP_EOL;
@@ -75,6 +73,17 @@ if ($isCli) {
 }
 
 if (!$result['ok']) {
-    sendJson($result, count($result['blocked_destructive']) > 0 ? 409 : 500);
+    $status = (!empty($result['blocked_destructive']) || !empty($result['checksum_mismatches'])) ? 409 : 500;
+    sendJson($result, $status);
 }
+
+try {
+    writeAuditLog($pdo, $actor, 'Apply Database Migrations', 'Migrations', 'schema_migrations', [
+        'applied' => array_map(fn($m) => (string)$m['file'], $result['applied_now']),
+        'backup'  => $result['backup']['filename'] ?? '',
+    ]);
+} catch (Throwable $ignored) {
+    // Do not fail completed migration response
+}
+
 sendJson($result);

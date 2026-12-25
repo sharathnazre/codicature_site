@@ -1011,6 +1011,11 @@ export function HostingerSetupPanel() {
                     {diag.migrations.failed.length > 0 && (
                       <div className="text-[#991B1B]">Failed: {diag.migrations.failed.map((f) => f.filename).join(', ')}</div>
                     )}
+                    {diag.migrations.checksum_mismatches && diag.migrations.checksum_mismatches.length > 0 && (
+                      <div className="text-[#991B1B]">
+                        Checksum mismatch: {diag.migrations.checksum_mismatches.map((m) => m.filename).join(', ')}
+                      </div>
+                    )}
                   </div>
                 )}
               </div>

@@ -511,6 +511,7 @@ export interface AdminDiagnosticsResult {
     failed_count: number;
     pending_count: number;
     pending: string[];
+    checksum_mismatches?: { filename: string; expected: string; actual: string }[];
     failed: { filename: string; error: string }[];
   };
   smtp: {
@@ -1140,3 +1141,234 @@ export function downloadCsv(filename: string, rows: Record<string, string | numb
   document.body.removeChild(a);
   URL.revokeObjectURL(url);
 }
+
+// =========================================================================
+// 8. ADMINISTRATOR PENDING DATABASE UPDATES & 8-STEP WEB INSTALLER API
+// =========================================================================
+
+export async function applyDatabaseUpdates(options?: {
+  allow_destructive?: boolean;
+  retry_failed?: boolean;
+}): Promise<{
+  ok: boolean;
+  applied_now: { file: string; version: string; name: string; statements: number; execution_ms: number }[];
+  already_applied: number;
+  backup?: { ok: boolean; filename?: string; size_bytes?: number; error?: string } | null;
+  blocked_destructive?: { file: string; operations: string[] }[];
+  checksum_mismatches?: { filename: string; expected: string; actual: string }[];
+  failed?: { file: string; version: string; error: string } | null;
+  error?: string;
+}> {
+  const endpoint = apiEndpoint('migrate');
+  if (!endpoint || !memoryToken) {
+    throw new Error('Database updates require an authenticated Super Admin session against the live PHP API.');
+  }
+  const res = await fetch(endpoint, {
+    method: 'POST',
+    headers: {
+      'Content-Type': 'application/json',
+      Authorization: `Bearer ${memoryToken}`,
+    },
+    body: JSON.stringify({
+      allow_destructive: Boolean(options?.allow_destructive),
+      retry_failed: Boolean(options?.retry_failed),
+    }),
+  });
+  const data = await res.json().catch(() => ({}));
+  if (!res.ok && !('ok' in data)) {
+    throw new Error(data.error || 'Unable to apply database updates.');
+  }
+  return data;
+}
+
+export interface InstallWizardStatus {
+  isLive: boolean;
+  ok: boolean;
+  is_installed: boolean;
+  locked: boolean;
+  requires_install_token: boolean;
+  token_configured: boolean;
+  env_file_found: boolean;
+  error?: string;
+}
+
+export interface InstallRequirementCheck {
+  key: string;
+  label: string;
+  ok: boolean;
+  detail: string;
+}
+
+export async function getInstallWizardStatus(): Promise<InstallWizardStatus> {
+  const endpoint = apiEndpoint('install');
+  if (!endpoint) {
+    return {
+      isLive: false,
+      ok: false,
+      is_installed: false,
+      locked: false,
+      requires_install_token: true,
+      token_configured: false,
+      env_file_found: false,
+      error: 'Running in local preview mode without a live PHP server. Upload the production build to Hostinger to run /install.',
+    };
+  }
+  try {
+    const res = await fetch(`${endpoint}?action=status`, { cache: 'no-store' });
+    const data = await res.json().catch(() => null);
+    if (!data) {
+      return {
+        isLive: true,
+        ok: false,
+        is_installed: false,
+        locked: false,
+        requires_install_token: true,
+        token_configured: false,
+        env_file_found: false,
+        error: 'Installer endpoint returned an unexpected response.',
+      };
+    }
+    return {
+      isLive: true,
+      ok: Boolean(data.ok),
+      is_installed: Boolean(data.is_installed),
+      locked: Boolean(data.locked),
+      requires_install_token: Boolean(data.requires_install_token ?? true),
+      token_configured: Boolean(data.token_configured),
+      env_file_found: Boolean(data.env_file_found),
+      error: data.error,
+    };
+  } catch {
+    return {
+      isLive: true,
+      ok: false,
+      is_installed: false,
+      locked: false,
+      requires_install_token: true,
+      token_configured: false,
+      env_file_found: false,
+      error: 'Unable to reach /api/install.php. Confirm the PHP backend is uploaded.',
+    };
+  }
+}
+
+async function installerPost(action: string, installToken: string, body: Record<string, unknown>) {
+  const endpoint = apiEndpoint('install');
+  if (!endpoint) {
+    throw new Error('Installer requires the live PHP API on Hostinger.');
+  }
+  const res = await fetch(`${endpoint}?action=${encodeURIComponent(action)}`, {
+    method: 'POST',
+    headers: {
+      'Content-Type': 'application/json',
+      'X-Install-Token': installToken.trim(),
+    },
+    body: JSON.stringify({ ...body, install_token: installToken.trim() }),
+  });
+  const data = await res.json().catch(() => ({}));
+  return { ok: res.ok, status: res.status, data };
+}
+
+export async function verifyInstallToken(installToken: string): Promise<void> {
+  const { ok, data } = await installerPost('verify_token', installToken, {});
+  if (!ok) throw new Error(data.error || 'Invalid installation token.');
+}
+
+export async function checkInstallRequirements(installToken: string): Promise<{ ok: boolean; checks: InstallRequirementCheck[] }> {
+  const { ok, data } = await installerPost('requirements', installToken, {});
+  if (!Array.isArray(data.checks)) {
+    throw new Error(data.error || 'Unable to inspect server requirements.');
+  }
+  return { ok: Boolean(ok && data.ok), checks: data.checks as InstallRequirementCheck[] };
+}
+
+export async function testWizardDatabase(
+  installToken: string,
+  db: { host: string; port: number; name: string; user: string; pass: string; charset: string }
+): Promise<{
+  ok: boolean;
+  server_version?: string;
+  charset?: string;
+  session_tz?: string;
+  privileges_ok?: boolean | null;
+  missing_grants?: string[];
+  db_state?: 'empty' | 'codicature' | 'other_non_empty';
+  tables_count?: number;
+  is_installed?: boolean;
+  message?: string;
+  error?: string;
+}> {
+  const { ok, data } = await installerPost('test_db', installToken, { db });
+  if (!ok && !data.message) {
+    return { ok: false, error: data.error || 'Database connection test failed.' };
+  }
+  return data;
+}
+
+export async function testWizardSmtp(
+  installToken: string,
+  smtp: {
+    host: string;
+    port: number;
+    encryption: string;
+    user: string;
+    pass: string;
+    from_name: string;
+    from_email: string;
+  },
+  to: string
+): Promise<{ ok: boolean; stage: string; transport?: string; error?: string }> {
+  const { data } = await installerPost('test_smtp', installToken, { smtp, to });
+  return {
+    ok: Boolean(data.ok),
+    stage: String(data.stage || 'unknown'),
+    transport: String(data.transport || ''),
+    error: String(data.error || ''),
+  };
+}
+
+export async function runFullWebInstall(
+  installToken: string,
+  payload: {
+    db: { host: string; port: number; name: string; user: string; pass: string; charset: string };
+    admin: { username: string; full_name: string; email: string; password: string };
+    business: {
+      company_name: string;
+      website_url: string;
+      currency: string;
+      timezone: string;
+      email: string;
+      logo_url: string;
+      phone: string;
+      address: string;
+      gstin: string;
+    };
+    smtp: {
+      skip: boolean;
+      enabled: boolean;
+      host: string;
+      port: number;
+      encryption: string;
+      user: string;
+      pass: string;
+      from_name: string;
+      from_email: string;
+    };
+  }
+): Promise<{
+  ok: boolean;
+  message: string;
+  schema_version: string;
+  migrations_applied: string[];
+  admin_username: string;
+  redirect_to: string;
+}> {
+  const starter = createInitialEnterpriseState();
+  const { ok, data } = await installerPost('install', installToken, {
+    ...payload,
+    initial_state: starter,
+  });
+  if (!ok) throw new Error(data.error || 'Installation failed.');
+  return data;
+}
+

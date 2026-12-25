@@ -5,21 +5,20 @@ declare(strict_types=1);
  * Internal Version-Controlled Database Migration Runner (/api/migration_runner.php)
  * Direct HTTP access is blocked by /api/.htaccess.
  *
- * Guarantees:
- *   - Upgrades legacy schema_migrations safely (version, migration_name, checksum, status, error_message, execution_ms)
- *   - Acquires MySQL advisory lock to prevent concurrent execution
- *   - Blocks destructive SQL (DROP/TRUNCATE/DELETE/DROP COLUMN) unless explicitly approved
- *   - Automatically creates a private SQL backup outside public_html before applying upgrades
- *   - Stops safely on first failure and records sanitized error details
- *   - Never duplicates or re-runs applied migrations
+ * Strict Production Safety Guarantees:
+ *   1. Stops immediately if required MySQL privileges are missing.
+ *   2. Acquires MySQL advisory lock to prevent concurrent execution.
+ *   3. Validates SHA-256 checksums of previously applied migrations.
+ *   4. Refuses to retry partially failed migrations unless explicitly reviewed ($retryFailed = true).
+ *   5. Blocks destructive SQL (DROP/TRUNCATE/DELETE/DROP COLUMN) unless explicitly approved.
+ *   6. Creates AND validates a private SQL backup outside public_html BEFORE schema upgrades;
+ *      ABORTS upgrade immediately if backup creation or validation fails.
+ *   7. Stops safely on first failure and records sanitized error details.
  */
 
 require_once __DIR__ . '/db.php';
 require_once __DIR__ . '/backup_helper.php';
 
-/**
- * Ensure schema_migrations exists with full tracking columns (non-destructive upgrade).
- */
 function ensureMigrationTrackingTable(PDO $pdo): void
 {
     $pdo->exec(
@@ -56,67 +55,102 @@ function ensureMigrationTrackingTable(PDO $pdo): void
 }
 
 /**
- * Extract version prefix & readable migration name from a migration filename.
- *
  * @return array{version:string, name:string}
  */
 function parseMigrationFilename(string $filename): array
 {
     $base = preg_replace('/\.sql$/i', '', $filename) ?? $filename;
     if (preg_match('/^(\d+)_(.+)$/', $base, $m) === 1) {
-        return [
-            'version' => $m[1],
-            'name'    => str_replace('_', ' ', $m[2]),
-        ];
+        return ['version' => $m[1], 'name' => str_replace('_', ' ', $m[2])];
     }
     return ['version' => '000', 'name' => str_replace('_', ' ', $base)];
 }
 
 /**
- * Inspect applied, failed, and pending migrations without executing changes.
+ * Verify SHA-256 checksums of already-applied migration files that recorded a checksum.
  *
- * @return array{schema_version:string, applied_count:int, failed_count:int, pending_count:int, applied:array, failed:array, pending:string[], tracking_ready:bool}
+ * @param array<int,array<string,mixed>> $appliedRows
+ * @return array<int,array{filename:string, expected:string, actual:string}>
+ */
+function detectChecksumMismatches(array $appliedRows, string $migrationsDir): array
+{
+    $mismatches = [];
+    foreach ($appliedRows as $row) {
+        $filename = (string)($row['filename'] ?? '');
+        $stored = trim((string)($row['checksum'] ?? ''));
+        if ($filename === '' || $stored === '' || strlen($stored) !== 64) {
+            continue;
+        }
+        $filePath = rtrim($migrationsDir, '/\\') . '/' . basename($filename);
+        if (!is_file($filePath) || !is_readable($filePath)) {
+            continue;
+        }
+        $content = file_get_contents($filePath);
+        if ($content === false) {
+            continue;
+        }
+        $actual = hash('sha256', $content);
+        if (!hash_equals($stored, $actual)) {
+            $mismatches[] = [
+                'filename' => $filename,
+                'expected' => substr($stored, 0, 12),
+                'actual'   => substr($actual, 0, 12),
+            ];
+        }
+    }
+    return $mismatches;
+}
+
+/**
+ * Inspect applied, failed, checksum-mismatched, and pending migrations without executing SQL.
+ *
+ * @return array{tracking_ready:bool, schema_version:string, applied_count:int, failed_count:int, pending_count:int, applied:array, failed:array, pending:string[], checksum_mismatches:array}
  */
 function inspectMigrationStatus(PDO $pdo, string $migrationsDir): array
 {
     $trackingReady = dbTableExists($pdo, 'schema_migrations');
     $hasStatusCol = $trackingReady && dbColumnExists($pdo, 'schema_migrations', 'status');
+    $hasChecksumCol = $trackingReady && dbColumnExists($pdo, 'schema_migrations', 'checksum');
     $appliedRows = [];
     $failedRows = [];
     $appliedNames = [];
 
     if ($trackingReady) {
         if ($hasStatusCol) {
-            $rows = $pdo->query('SELECT filename, version, migration_name, status, error_message, execution_ms, applied_at FROM schema_migrations ORDER BY filename ASC')->fetchAll();
+            $ckSel = $hasChecksumCol ? 'checksum,' : '"" AS checksum,';
+            $rows = $pdo->query("SELECT filename, version, migration_name, {$ckSel} status, error_message, execution_ms, applied_at FROM schema_migrations ORDER BY filename ASC")->fetchAll();
             foreach ($rows as $row) {
                 $status = (string)($row['status'] ?? 'applied');
                 if ($status === 'applied') {
                     $appliedRows[] = $row;
                     $appliedNames[] = (string)$row['filename'];
-                } elseif ($status === 'failed') {
+                } elseif ($status === 'failed' || $status === 'running') {
                     $failedRows[] = $row;
                 }
             }
         } else {
             $rows = $pdo->query('SELECT filename, applied_at FROM schema_migrations ORDER BY filename ASC')->fetchAll();
             foreach ($rows as $row) {
-                $appliedRows[] = array_merge($row, ['status' => 'applied']);
+                $appliedRows[] = array_merge($row, ['status' => 'applied', 'checksum' => '']);
                 $appliedNames[] = (string)$row['filename'];
             }
         }
     }
 
+    $failedNames = array_map(fn($r) => (string)($r['filename'] ?? ''), $failedRows);
     $pending = [];
     if (is_dir($migrationsDir)) {
         $files = glob($migrationsDir . '/*.sql') ?: [];
         sort($files);
         foreach ($files as $file) {
             $name = basename($file);
-            if (!in_array($name, $appliedNames, true)) {
+            if (!in_array($name, $appliedNames, true) && !in_array($name, $failedNames, true)) {
                 $pending[] = $name;
             }
         }
     }
+
+    $mismatches = detectChecksumMismatches($appliedRows, $migrationsDir);
 
     $schemaVersion = 'uninitialized';
     if (dbTableExists($pdo, 'system_install_state')) {
@@ -127,59 +161,101 @@ function inspectMigrationStatus(PDO $pdo, string $migrationsDir): array
     }
 
     return [
-        'tracking_ready' => $trackingReady,
-        'schema_version' => $schemaVersion,
-        'applied_count'  => count($appliedRows),
-        'failed_count'   => count($failedRows),
-        'pending_count'  => count($pending),
-        'applied'        => $appliedRows,
-        'failed'         => $failedRows,
-        'pending'        => $pending,
+        'tracking_ready'      => $trackingReady,
+        'schema_version'      => $schemaVersion,
+        'applied_count'       => count($appliedRows),
+        'failed_count'        => count($failedRows),
+        'pending_count'       => count($pending),
+        'applied'             => $appliedRows,
+        'failed'              => $failedRows,
+        'pending'             => $pending,
+        'checksum_mismatches' => $mismatches,
     ];
 }
 
 /**
- * Run pending migrations safely under an advisory lock with pre-upgrade backup.
+ * Run pending migrations safely under an advisory lock with mandatory privilege,
+ * checksum, failed-state, destructive-SQL, and validated pre-upgrade backup gates.
  *
- * @return array{ok:bool, applied_now:array, already_applied:int, backup:array|null, blocked_destructive:array, failed:array|null, error:string}
+ * @return array{ok:bool, applied_now:array, already_applied:int, backup:array|null, blocked_destructive:array, checksum_mismatches:array, failed:array|null, error:string}
  */
-function runPendingMigrations(PDO $pdo, array $config, string $migrationsDir, string $actor = 'system', bool $allowDestructive = false, bool $createBackup = true): array
-{
+function runPendingMigrations(
+    PDO $pdo,
+    array $config,
+    string $migrationsDir,
+    string $actor = 'system',
+    bool $allowDestructive = false,
+    bool $createBackup = true,
+    bool $retryFailed = false
+): array {
+    $emptyFail = fn(string $err, array $extra = []): array => array_merge([
+        'ok'                  => false,
+        'applied_now'         => [],
+        'already_applied'     => 0,
+        'backup'              => null,
+        'blocked_destructive' => [],
+        'checksum_mismatches' => [],
+        'failed'              => null,
+        'error'               => $err,
+    ], $extra);
+
     if (!is_dir($migrationsDir)) {
-        return [
-            'ok'                  => false,
-            'applied_now'         => [],
-            'already_applied'     => 0,
-            'backup'              => null,
-            'blocked_destructive' => [],
-            'failed'              => null,
-            'error'               => 'Migrations directory is missing from deployment package.',
-        ];
+        return $emptyFail('Migrations directory is missing from deployment package.');
     }
 
+    // 1. Mandatory privilege check before touching schema
+    $privs = dbCheckPrivileges($pdo);
+    if ($privs['checked'] && !$privs['has_all_required']) {
+        return $emptyFail('Missing required MySQL privileges: ' . implode(', ', $privs['missing']) . '. Database update stopped safely.');
+    }
+
+    // 2. Acquire advisory lock to prevent concurrent execution
     if (!dbAcquireLock($pdo, 'codicature_migrate_lock', 30)) {
-        return [
-            'ok'                  => false,
-            'applied_now'         => [],
-            'already_applied'     => 0,
-            'backup'              => null,
-            'blocked_destructive' => [],
-            'failed'              => null,
-            'error'               => 'Another migration or installation process is currently running. Try again shortly.',
-        ];
+        return $emptyFail('Another migration or installation process is currently running. Try again shortly.');
     }
 
     try {
         ensureMigrationTrackingTable($pdo);
 
-        $applied = $pdo->query("SELECT filename FROM schema_migrations WHERE status = 'applied'")->fetchAll(PDO::FETCH_COLUMN);
+        $rows = $pdo->query('SELECT filename, checksum, status FROM schema_migrations')->fetchAll();
+        $appliedRows = [];
+        $appliedNames = [];
+        $failedNames = [];
+        foreach ($rows as $row) {
+            $st = (string)($row['status'] ?? 'applied');
+            $fn = (string)($row['filename'] ?? '');
+            if ($st === 'applied') {
+                $appliedRows[] = $row;
+                $appliedNames[] = $fn;
+            } elseif ($st === 'failed' || $st === 'running') {
+                $failedNames[] = $fn;
+            }
+        }
+
+        // 3. Validate checksums of previously applied migrations
+        $mismatches = detectChecksumMismatches($appliedRows, $migrationsDir);
+        if (count($mismatches) > 0) {
+            return $emptyFail(
+                'Previously applied migration file(s) changed on disk (checksum mismatch). Upgrade halted for safety.',
+                ['already_applied' => count($appliedNames), 'checksum_mismatches' => $mismatches]
+            );
+        }
+
+        // 4. Never retry partially failed migrations without explicit administrator review
+        if (count($failedNames) > 0 && !$retryFailed) {
+            return $emptyFail(
+                'Previous migration failed (' . implode(', ', $failedNames) . '). Review error details before retrying explicitly.',
+                ['already_applied' => count($appliedNames)]
+            );
+        }
+
         $files = glob($migrationsDir . '/*.sql') ?: [];
         sort($files);
 
         $toRun = [];
         foreach ($files as $file) {
             $name = basename($file);
-            if (!in_array($name, $applied, true)) {
+            if (!in_array($name, $appliedNames, true)) {
                 $toRun[] = $file;
             }
         }
@@ -188,15 +264,16 @@ function runPendingMigrations(PDO $pdo, array $config, string $migrationsDir, st
             return [
                 'ok'                  => true,
                 'applied_now'         => [],
-                'already_applied'     => count($applied),
+                'already_applied'     => count($appliedNames),
                 'backup'              => null,
                 'blocked_destructive' => [],
+                'checksum_mismatches' => [],
                 'failed'              => null,
                 'error'               => '',
             ];
         }
 
-        // Pre-scan all pending migrations for destructive statements BEFORE running any SQL
+        // 5. Block destructive SQL unless explicitly approved
         if (!$allowDestructive) {
             $blocked = [];
             foreach ($toRun as $file) {
@@ -210,24 +287,25 @@ function runPendingMigrations(PDO $pdo, array $config, string $migrationsDir, st
                 }
             }
             if (count($blocked) > 0) {
-                return [
-                    'ok'                  => false,
-                    'applied_now'         => [],
-                    'already_applied'     => count($applied),
-                    'backup'              => null,
-                    'blocked_destructive' => $blocked,
-                    'failed'              => null,
-                    'error'               => 'Destructive SQL detected in pending migration(s). Explicit administrator approval is required.',
-                ];
+                return $emptyFail(
+                    'Destructive SQL detected in pending migration(s). Explicit administrator approval is required.',
+                    ['already_applied' => count($appliedNames), 'blocked_destructive' => $blocked]
+                );
             }
         }
 
-        // Create pre-migration backup outside public_html when existing tables are present
+        // 6. Mandatory validated pre-migration backup on existing databases — STOP if backup fails!
         $backupMeta = null;
         if ($createBackup) {
             $existingTables = (int)$pdo->query('SELECT COUNT(*) FROM information_schema.tables WHERE table_schema = DATABASE()')->fetchColumn();
             if ($existingTables > 1) {
                 $backupMeta = createDatabaseBackup($pdo, $config, 'Pre-Migration Backup (' . count($toRun) . ' pending)', 'Scheduled', $actor);
+                if (!$backupMeta['ok'] || empty($backupMeta['validated'])) {
+                    return $emptyFail(
+                        'Pre-migration backup failed (' . ($backupMeta['error'] ?: 'validation failed') . '). Upgrade aborted so existing data stays untouched.',
+                        ['already_applied' => count($appliedNames), 'backup' => $backupMeta]
+                    );
+                }
             }
         }
 
@@ -241,7 +319,6 @@ function runPendingMigrations(PDO $pdo, array $config, string $migrationsDir, st
             }
             $checksum = hash('sha256', $sql);
 
-            // Mark running
             $pdo->prepare(
                 'INSERT INTO schema_migrations (filename, version, migration_name, checksum, status, error_message, applied_by, execution_ms)
                  VALUES (:fn, :ver, :nm, :ck, "running", NULL, :by, 0)
@@ -286,20 +363,19 @@ function runPendingMigrations(PDO $pdo, array $config, string $migrationsDir, st
                     // Ignore secondary tracking write errors
                 }
 
-                return [
-                    'ok'                  => false,
-                    'applied_now'         => $ran,
-                    'already_applied'     => count($applied),
-                    'backup'              => $backupMeta,
-                    'blocked_destructive' => [],
-                    'failed'              => ['file' => $name, 'version' => $meta['version'], 'error' => $safeMsg],
-                    'error'               => "Migration stopped safely at {$name}. Existing data was preserved.",
-                ];
+                return $emptyFail(
+                    "Migration stopped safely at {$name}. Existing data was preserved.",
+                    [
+                        'applied_now'     => $ran,
+                        'already_applied' => count($appliedNames),
+                        'backup'          => $backupMeta,
+                        'failed'          => ['file' => $name, 'version' => $meta['version'], 'error' => $safeMsg],
+                    ]
+                );
             }
         }
 
-        // Update tracked schema version if install state exists
-        if (dbTableExists($pdo, 'system_install_state')) {
+        if (dbTableExists($pdo, 'system_install_state') && count($ran) > 0) {
             $latestVersion = end($ran)['version'] ?? '';
             if ($latestVersion !== '') {
                 $pdo->prepare('UPDATE system_install_state SET schema_version = :sv WHERE id = 1')
@@ -310,9 +386,10 @@ function runPendingMigrations(PDO $pdo, array $config, string $migrationsDir, st
         return [
             'ok'                  => true,
             'applied_now'         => $ran,
-            'already_applied'     => count($applied),
+            'already_applied'     => count($appliedNames),
             'backup'              => $backupMeta,
             'blocked_destructive' => [],
+            'checksum_mismatches' => [],
             'failed'              => null,
             'error'               => '',
         ];

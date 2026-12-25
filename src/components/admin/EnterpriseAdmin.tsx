@@ -41,11 +41,14 @@ import {
 } from 'lucide-react';
 import { EnterpriseStoreState, EnterpriseUser, ModuleKey } from '../../types/enterprise';
 import {
+  AdminDiagnosticsResult,
   ApiAuthStatus,
+  applyDatabaseUpdates,
   canAccessModule,
   changeMyPassword,
   checkApiAuthStatus,
   DbTestResult,
+  fetchAdminDiagnostics,
   getSessionUser,
   getSyncInfo,
   loginAdmin,
@@ -211,6 +214,13 @@ export function EnterpriseAdmin({
   const [setupErr, setSetupErr] = useState('');
   const [settingUp, setSettingUp] = useState(false);
 
+  // Administrator-only pending database update check (never runs on public requests)
+  const [pendingMig, setPendingMig] = useState<NonNullable<AdminDiagnosticsResult['migrations']> | null>(null);
+  const [showUpdateModal, setShowUpdateModal] = useState(false);
+  const [applyingUpdate, setApplyingUpdate] = useState(false);
+  const [retryFailedAck, setRetryFailedAck] = useState(false);
+  const [updateResult, setUpdateResult] = useState<{ ok: boolean; text: string } | null>(null);
+
   useEffect(() => {
     const unsub = subscribeStore(() => {
       setSyncInfo(getSyncInfo());
@@ -239,6 +249,62 @@ export function EnterpriseAdmin({
       setAuthStatus((prev) => ({ ...prev, checked: true, isLive: false }));
     });
   }, [user]);
+
+  useEffect(() => {
+    if (!user || !syncInfo.isLive || (user.role !== 'super_admin' && user.role !== 'administrator')) {
+      setPendingMig(null);
+      return;
+    }
+    fetchAdminDiagnostics()
+      .then((d) => {
+        if (
+          d.migrations &&
+          (d.migrations.pending_count > 0 ||
+            d.migrations.failed_count > 0 ||
+            (d.migrations.checksum_mismatches?.length || 0) > 0)
+        ) {
+          setPendingMig(d.migrations);
+        } else {
+          setPendingMig(null);
+        }
+      })
+      .catch(() => {
+        // Ignore silent background check failures; manual Diagnostics reports real errors
+      });
+  }, [user, syncInfo.isLive]);
+
+  const handleApplyDbUpdate = async () => {
+    setApplyingUpdate(true);
+    setUpdateResult(null);
+    try {
+      const res = await applyDatabaseUpdates({ retry_failed: retryFailedAck });
+      if (!res.ok) {
+        setUpdateResult({ ok: false, text: res.error || 'Database update stopped safely. Existing data was preserved.' });
+        return;
+      }
+      const bkpNote = res.backup?.filename ? ` Validated backup saved (${res.backup.filename}).` : '';
+      setUpdateResult({
+        ok: true,
+        text: `Applied ${res.applied_now.length} migration(s) safely.${bkpNote}`,
+      });
+      setRetryFailedAck(false);
+      const refreshed = await fetchAdminDiagnostics().catch(() => null);
+      if (
+        refreshed?.migrations &&
+        (refreshed.migrations.pending_count > 0 ||
+          refreshed.migrations.failed_count > 0 ||
+          (refreshed.migrations.checksum_mismatches?.length || 0) > 0)
+      ) {
+        setPendingMig(refreshed.migrations);
+      } else {
+        setPendingMig(null);
+      }
+    } catch (err) {
+      setUpdateResult({ ok: false, text: err instanceof Error ? err.message : 'Unable to apply database update.' });
+    } finally {
+      setApplyingUpdate(false);
+    }
+  };
 
   const visibleGroups = useMemo(() => {
     return NAV_GROUPS.map((g) => ({
@@ -370,6 +436,13 @@ export function EnterpriseAdmin({
               <p className="text-sm text-[#6E6E73]">
                 Validates MySQL connectivity, installs missing tables safely without overwriting records, initializes INR / Asia/Kolkata settings, and locks setup permanently.
               </p>
+              <button
+                type="button"
+                onClick={() => onNavigate('/install')}
+                className="inline-flex items-center gap-1.5 text-xs font-semibold text-[#007AFF] hover:underline cursor-pointer"
+              >
+                Open Full 8-Step Installation Wizard (/install)
+              </button>
             </div>
 
             {/* Real MySQL Connectivity Status (zero credentials exposed) */}
@@ -909,8 +982,115 @@ export function EnterpriseAdmin({
           </div>
         )}
 
+        {pendingMig && (
+          <div className="mx-4 sm:mx-6 mt-4 rounded-2xl border border-[#D97706]/30 bg-[#FFFBEB] px-4 py-3 flex flex-wrap items-center justify-between gap-2 no-print">
+            <div className="flex items-center gap-2 text-xs font-medium text-[#92400E]">
+              <Database className="w-4 h-4 shrink-0" />
+              <span>
+                Database update attention: {pendingMig.pending_count} pending, {pendingMig.failed_count} failed
+                {(pendingMig.checksum_mismatches?.length || 0) > 0 ? `, ${pendingMig.checksum_mismatches?.length} checksum mismatch` : ''} (Schema {pendingMig.schema_version}).
+              </span>
+            </div>
+            <button
+              type="button"
+              onClick={() => {
+                setUpdateResult(null);
+                setShowUpdateModal(true);
+              }}
+              className="text-xs font-bold text-[#92400E] underline cursor-pointer"
+            >
+              Review & Apply Update
+            </button>
+          </div>
+        )}
+
         <main className="flex-1 p-4 sm:p-6 lg:p-8 max-w-[1600px] w-full mx-auto">{renderPanel()}</main>
       </div>
+
+      <ModalShell
+        open={showUpdateModal}
+        title="Pending Database Update"
+        size="md"
+        onClose={() => {
+          if (!applyingUpdate) setShowUpdateModal(false);
+        }}
+        footer={
+          <>
+            <button type="button" disabled={applyingUpdate} onClick={() => setShowUpdateModal(false)} className={btnSecondaryCls}>
+              Close
+            </button>
+            {user.role === 'super_admin' && pendingMig && (
+              <button
+                type="button"
+                disabled={
+                  applyingUpdate ||
+                  (pendingMig.checksum_mismatches?.length || 0) > 0 ||
+                  (pendingMig.failed_count > 0 && !retryFailedAck)
+                }
+                onClick={handleApplyDbUpdate}
+                className={btnPrimaryCls}
+              >
+                {applyingUpdate ? <Loader2 className="w-4 h-4 animate-spin" /> : <Database className="w-4 h-4" />}
+                {applyingUpdate ? 'Backing Up & Updating…' : 'Apply Database Update'}
+              </button>
+            )}
+          </>
+        }
+      >
+        <div className="space-y-4 text-xs">
+          <p className="text-[#6E6E73]">
+            A validated private database backup is created outside <code>public_html</code> before any schema changes run. If backup or migration fails, the update stops safely and preserves all existing business records.
+          </p>
+          {pendingMig && pendingMig.pending.length > 0 && (
+            <div className="rounded-xl bg-[#F5F5F7] p-3 space-y-1">
+              <div className="font-bold text-[#1D1D1F]">Pending Migrations ({pendingMig.pending.length})</div>
+              {pendingMig.pending.map((f) => (
+                <div key={f} className="font-mono text-[#123B5D]">{f}</div>
+              ))}
+            </div>
+          )}
+          {pendingMig && pendingMig.failed.length > 0 && (
+            <div className="rounded-xl bg-[#FEF2F2] border border-[#DC2626]/20 p-3 space-y-2 text-[#991B1B]">
+              <div className="font-bold">Failed Migrations Requiring Review</div>
+              {pendingMig.failed.map((f) => (
+                <div key={f.filename} className="font-mono">{f.filename}: {f.error}</div>
+              ))}
+              <label className="flex items-center gap-2 font-medium cursor-pointer pt-1">
+                <input
+                  type="checkbox"
+                  checked={retryFailedAck}
+                  onChange={(e) => setRetryFailedAck(e.target.checked)}
+                />
+                I have reviewed the failure above and authorize retrying.
+              </label>
+            </div>
+          )}
+          {pendingMig && (pendingMig.checksum_mismatches?.length || 0) > 0 && (
+            <div className="rounded-xl bg-[#FEF2F2] border border-[#DC2626]/20 p-3 space-y-1 text-[#991B1B]">
+              <div className="font-bold">Checksum Mismatch Detected (Update Blocked)</div>
+              {pendingMig.checksum_mismatches?.map((m) => (
+                <div key={m.filename} className="font-mono">
+                  {m.filename} (expected {m.expected}…, found {m.actual}…)
+                </div>
+              ))}
+            </div>
+          )}
+          {user.role !== 'super_admin' && (
+            <div className="rounded-xl bg-[#EFF6FF] border border-[#2563EB]/20 p-3 text-[#1D4ED8]">
+              Only a Super Administrator can execute database migrations.
+            </div>
+          )}
+          {updateResult && (
+            <div className={`rounded-xl border px-3 py-2.5 font-medium ${
+              updateResult.ok
+                ? 'bg-[#ECFDF5] border-[#10B981]/25 text-[#065F46]'
+                : 'bg-[#FEF2F2] border-[#DC2626]/20 text-[#991B1B]'
+            }`}>
+              {updateResult.text}
+            </div>
+          )}
+        </div>
+      </ModalShell>
 
       <ModalShell
         open={showChangePw || (authStatus.isLive && Boolean(user.must_change_password))}

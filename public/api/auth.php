@@ -73,11 +73,12 @@ try {
 
         $body = getJsonBody();
         $expectedToken = (string)($config['install_token'] ?? '');
-        if ($expectedToken !== '') {
-            $providedToken = (string)($_SERVER['HTTP_X_INSTALL_TOKEN'] ?? ($body['install_token'] ?? ''));
-            if (!hash_equals($expectedToken, $providedToken)) {
-                sendJson(['error' => 'Invalid or missing installation token.'], 403);
-            }
+        if (strlen($expectedToken) < 12) {
+            sendJson(['error' => 'Initial setup requires a strong INSTALL_TOKEN configured privately in server .env.'], 403);
+        }
+        $providedToken = (string)($_SERVER['HTTP_X_INSTALL_TOKEN'] ?? ($body['install_token'] ?? ''));
+        if ($providedToken === '' || !hash_equals($expectedToken, $providedToken)) {
+            sendJson(['error' => 'Invalid or missing installation token.'], 403);
         }
 
         $username = strtolower(preg_replace('/[^a-zA-Z0-9._-]/', '', cleanString($body['username'] ?? '', 80)));

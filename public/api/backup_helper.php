@@ -5,8 +5,8 @@ declare(strict_types=1);
  * Internal Private Backup Helper (/api/backup_helper.php)
  * Direct HTTP access is blocked by /api/.htaccess.
  *
- * Creates full pure-PHP PDO SQL backups (works on Hostinger shared hosting even when
- * shell exec / mysqldump is disabled), enforces BACKUP_DIR confinement strictly
+ * Creates & validates full pure-PHP PDO SQL backups (works on Hostinger shared hosting
+ * even when shell exec / mysqldump is disabled), enforces BACKUP_DIR confinement strictly
  * outside public_html, compresses with gzip when zlib is available, and chmods 0600.
  */
 
@@ -95,9 +95,42 @@ function inspectBackupDirectory(array $config): array
 }
 
 /**
- * Create a pure-PHP SQL backup strictly outside public_html before schema upgrades.
+ * Validate a newly written backup archive (exists, non-empty, valid gzip/SQL content).
+ */
+function validateBackupArchive(string $filePath, bool $compressed): bool
+{
+    if (!is_file($filePath) || !is_readable($filePath)) {
+        return false;
+    }
+    $size = @filesize($filePath);
+    if (!is_int($size) || $size < 32) {
+        return false;
+    }
+    $fh = @fopen($filePath, 'rb');
+    if ($fh === false) {
+        return false;
+    }
+    $head = (string)@fread($fh, 64);
+    @fclose($fh);
+    if ($compressed) {
+        // Verify RFC 1952 gzip magic bytes (0x1f 0x8b) and successful inflate
+        if (strlen($head) < 2 || ord($head[0]) !== 0x1f || ord($head[1]) !== 0x8b) {
+            return false;
+        }
+        $raw = @file_get_contents($filePath);
+        if ($raw === false || !function_exists('gzdecode')) {
+            return $raw !== false;
+        }
+        $decoded = @gzdecode($raw);
+        return is_string($decoded) && str_contains($decoded, 'codiCature Automated MySQL Backup');
+    }
+    return str_contains($head, 'codiCature Automated MySQL Backup');
+}
+
+/**
+ * Create and validate a pure-PHP SQL backup strictly outside public_html before schema upgrades.
  *
- * @return array{ok:bool, filename:string, size_bytes:int, tables_count:int, compressed:bool, error:string}
+ * @return array{ok:bool, validated:bool, filename:string, size_bytes:int, tables_count:int, compressed:bool, error:string}
  */
 function createDatabaseBackup(PDO $pdo, array $config, string $label = 'Pre-Migration Snapshot', string $type = 'Scheduled', string $createdBy = 'system'): array
 {
@@ -105,6 +138,7 @@ function createDatabaseBackup(PDO $pdo, array $config, string $label = 'Pre-Migr
     if (!$dirCheck['outside_public'] || !$dirCheck['writable']) {
         return [
             'ok'           => false,
+            'validated'    => false,
             'filename'     => '',
             'size_bytes'   => 0,
             'tables_count' => 0,
@@ -117,6 +151,7 @@ function createDatabaseBackup(PDO $pdo, array $config, string $label = 'Pre-Migr
     if (count($tables) === 0) {
         return [
             'ok'           => true,
+            'validated'    => true,
             'filename'     => '',
             'size_bytes'   => 0,
             'tables_count' => 0,
@@ -126,7 +161,7 @@ function createDatabaseBackup(PDO $pdo, array $config, string $label = 'Pre-Migr
     }
 
     $backupDir = rtrim((string)$config['backup_dir'], '/\\');
-    $useGzip = function_exists('gzencode');
+    $useGzip = function_exists('gzencode') && function_exists('gzdecode');
     $filename = 'codicature_db_' . date('Ymd_His') . '_' . bin2hex(random_bytes(3)) . ($useGzip ? '.sql.gz' : '.sql');
     $targetPath = $backupDir . '/' . $filename;
 
@@ -157,11 +192,7 @@ function createDatabaseBackup(PDO $pdo, array $config, string $label = 'Pre-Migr
             $cols = array_map(fn($c) => '`' . str_replace('`', '``', (string)$c) . '`', array_keys($row));
             $vals = [];
             foreach ($row as $val) {
-                if ($val === null) {
-                    $vals[] = 'NULL';
-                } else {
-                    $vals[] = $pdo->quote((string)$val);
-                }
+                $vals[] = $val === null ? 'NULL' : $pdo->quote((string)$val);
             }
             $dump[] = 'INSERT INTO `' . $tableName . '` (' . implode(', ', $cols) . ') VALUES (' . implode(', ', $vals) . ');';
         }
@@ -175,6 +206,7 @@ function createDatabaseBackup(PDO $pdo, array $config, string $label = 'Pre-Migr
     if ($payload === false || @file_put_contents($targetPath, $payload, LOCK_EX) === false) {
         return [
             'ok'           => false,
+            'validated'    => false,
             'filename'     => '',
             'size_bytes'   => 0,
             'tables_count' => $tablesExported,
@@ -183,8 +215,22 @@ function createDatabaseBackup(PDO $pdo, array $config, string $label = 'Pre-Migr
         ];
     }
     @chmod($targetPath, 0600);
-    $sizeBytes = strlen($payload);
 
+    $validated = validateBackupArchive($targetPath, $useGzip);
+    if (!$validated) {
+        @unlink($targetPath);
+        return [
+            'ok'           => false,
+            'validated'    => false,
+            'filename'     => '',
+            'size_bytes'   => 0,
+            'tables_count' => $tablesExported,
+            'compressed'   => $useGzip,
+            'error'        => 'Backup archive integrity validation failed. Upgrade aborted to protect existing data.',
+        ];
+    }
+
+    $sizeBytes = strlen($payload);
     if (dbTableExists($pdo, 'backup_records')) {
         try {
             $bkpId = 'bkp_' . date('YmdHis') . '_' . bin2hex(random_bytes(2));
@@ -200,12 +246,13 @@ function createDatabaseBackup(PDO $pdo, array $config, string $label = 'Pre-Migr
                 ':path' => $filename,
             ]);
         } catch (Throwable $ignored) {
-            // Do not fail backup creation if metadata insert fails
+            // Do not fail validated backup if metadata insert fails
         }
     }
 
     return [
         'ok'           => true,
+        'validated'    => true,
         'filename'     => $filename,
         'size_bytes'   => $sizeBytes,
         'tables_count' => $tablesExported,
