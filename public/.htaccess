@@ -1,0 +1,63 @@
+# codiCature Production Apache / LiteSpeed Rules (Hostinger Business Hosting)
+# Works identically on staging.codicature.com and codicature.com (zero hardcoded URLs!)
+
+Options -Indexes
+RewriteEngine On
+
+# Force HTTPS when not on localhost
+RewriteCond %{HTTPS} !=on
+RewriteCond %{HTTP:X-Forwarded-Proto} !=https
+RewriteCond %{HTTP_HOST} !^localhost [NC]
+RewriteCond %{HTTP_HOST} !^127\.0\.0\.1
+RewriteRule ^ https://%{HTTP_HOST}%{REQUEST_URI} [L,R=301]
+
+# Block sensitive files (.env, SQL dumps, markdown docs, backups, hidden dotfiles)
+<FilesMatch "(^\.|\.(env|sql|md|log|bak|sh|json~)$)">
+  Require all denied
+</FilesMatch>
+
+# Block direct access to /migrations directory
+RewriteRule ^migrations(/|$) - [F,L]
+
+# Dynamic XML sitemap served by PHP from MySQL
+RewriteRule ^sitemap\.xml$ /api/sitemap.php [L]
+
+# Allow direct execution of /api/* PHP endpoints
+RewriteCond %{REQUEST_URI} ^/api/
+RewriteRule ^ - [L]
+
+# Serve existing static assets (JS, CSS, images, uploads, fonts, robots.txt) directly
+RewriteCond %{REQUEST_FILENAME} -f [OR]
+RewriteCond %{REQUEST_FILENAME} -d
+RewriteRule ^ - [L]
+
+# Route all other paths through redirect_handler.php:
+#  1) Checks MySQL seo_redirects for configurable HTTP 301/302 WordPress URL preservation
+#  2) Sends X-Robots-Tag: noindex, nofollow for /admin
+#  3) Falls back to compiled React SPA index.html
+RewriteRule ^ /api/redirect_handler.php [L]
+
+# Security Headers
+<IfModule mod_headers.c>
+  Header set X-Content-Type-Options "nosniff"
+  Header set X-Frame-Options "SAMEORIGIN"
+  Header set Referrer-Policy "strict-origin-when-cross-origin"
+  Header set Permissions-Policy "geolocation=(), microphone=(), camera=()"
+</IfModule>
+
+# Long-term immutable cache for hashed Vite build assets
+<IfModule mod_expires.c>
+  ExpiresActive On
+  ExpiresByType application/javascript "access plus 1 year"
+  ExpiresByType text/css "access plus 1 year"
+  ExpiresByType image/jpeg "access plus 6 months"
+  ExpiresByType image/png "access plus 6 months"
+  ExpiresByType image/webp "access plus 6 months"
+  ExpiresByType image/svg+xml "access plus 6 months"
+  ExpiresByType font/woff2 "access plus 1 year"
+</IfModule>
+
+# Gzip compression
+<IfModule mod_deflate.c>
+  AddOutputFilterByType DEFLATE text/html text/css application/javascript application/json image/svg+xml
+</IfModule>

@@ -21,12 +21,16 @@ import {
   InvoiceTemplate,
 } from '../../types/enterprise';
 import {
+  deleteRedirect,
   deleteUserAccount,
+  listRedirects,
   listUsers,
   mutateEnterpriseState,
   resetEnterpriseState,
   saveEnterpriseState,
+  saveRedirect,
   saveUserAccount,
+  SeoRedirect,
 } from '../../services/platformStore';
 import { getSavedApiBaseUrl, setSavedApiBaseUrl } from '../../config/api.js';
 import {
@@ -706,30 +710,60 @@ export function BackupsPanel({ state }: { state: EnterpriseStoreState }) {
 // =========================================================================
 export function HostingerSetupPanel() {
   const [apiUrl, setApiUrl] = useState(getSavedApiBaseUrl());
+  const [redirects, setRedirects] = useState<SeoRedirect[]>([]);
+  const [redirForm, setRedirForm] = useState({ source_path: '', target_url: '', status_code: 301 as 301 | 302, notes: '' });
   const [notice, setNotice] = useState<{ type: 'success' | 'error'; text: string } | null>(null);
 
+  const reloadRedirects = async () => {
+    try {
+      setRedirects(await listRedirects());
+    } catch {
+      // Ignore if backend not connected yet
+    }
+  };
+
+  useEffect(() => {
+    reloadRedirects();
+  }, []);
+
+  const handleAddRedirect = async () => {
+    if (!redirForm.source_path.trim() || !redirForm.target_url.trim()) {
+      setNotice({ type: 'error', text: 'Enter both old source path and new target path/URL.' });
+      return;
+    }
+    try {
+      await saveRedirect({ ...redirForm, is_enabled: true });
+      setRedirForm({ source_path: '', target_url: '', status_code: 301, notes: '' });
+      await reloadRedirects();
+      setNotice({ type: 'success', text: 'SEO redirect saved to MySQL.' });
+    } catch (err) {
+      setNotice({ type: 'error', text: err instanceof Error ? err.message : 'Unable to save redirect.' });
+    }
+  };
+
   const artifacts = [
-    { name: 'Enterprise MySQL Schema (40+ Tables)', file: '/schema_enterprise.sql' },
+    { name: 'Enterprise MySQL Schema (45+ Tables)', file: '/schema_enterprise.sql' },
+    { name: 'SQL Migration 002 (Workspace + 301 Redirects)', file: '/migrations/002_workspace_store_and_seo_redirects.sql' },
     { name: 'Database ER Diagram (Mermaid)', file: '/ER_DIAGRAM.md' },
     { name: 'Unified PHP REST API (Public + Admin)', file: '/api/platform.php' },
     { name: 'Dynamic XML Sitemap Generator', file: '/api/sitemap.php' },
-    { name: 'Hostinger Deployment Guide', file: '/api/README.md' },
+    { name: 'Hostinger Deployment Reference', file: '/api/README.md' },
   ];
 
   return (
     <div className="space-y-6">
       <SectionHeader
-        title="Hostinger Business Hosting Setup"
-        description="Connect this frontend directly to your Hostinger MySQL database via the bundled PHP 8.2+ REST API."
+        title="Hostinger Production Setup & SEO 301 Redirects"
+        description="On staging.codicature.com and codicature.com, the app automatically connects to same-origin /api with zero hardcoded URLs."
       />
       <InlineNotice notice={notice} onDismiss={() => setNotice(null)} />
 
       <div className={`${cardCls} p-5 space-y-3`}>
-        <h3 className="text-base font-bold text-[#1D1D1F] flex items-center gap-2"><KeyRound className="w-4 h-4 text-[#007AFF]" /> Live Hostinger API Endpoint</h3>
+        <h3 className="text-base font-bold text-[#1D1D1F] flex items-center gap-2"><KeyRound className="w-4 h-4 text-[#007AFF]" /> API Endpoint Override</h3>
         <div className="flex flex-col sm:flex-row gap-2">
           <input
             className={`${inputCls} font-mono`}
-            placeholder="https://codicature.com/api (leave blank for Preview Mode)"
+            placeholder="/api (auto-detected on staging & production domains)"
             value={apiUrl}
             onChange={(e) => setApiUrl(e.target.value)}
           />
@@ -737,7 +771,7 @@ export function HostingerSetupPanel() {
             type="button"
             onClick={() => {
               setSavedApiBaseUrl(apiUrl);
-              setNotice({ type: 'success', text: apiUrl ? `Connected API base URL to ${apiUrl}` : 'Switched back to local Preview Mode.' });
+              setNotice({ type: 'success', text: apiUrl ? `API endpoint set to ${apiUrl}` : 'Using automatic same-origin /api detection (or local preview).' });
             }}
             className={btnPrimaryCls}
           >
@@ -745,8 +779,77 @@ export function HostingerSetupPanel() {
           </button>
         </div>
         <p className="text-xs text-[#6E6E73]">
-          Current mode: <strong className="text-[#123B5D]">{getSavedApiBaseUrl() ? `Live API (${getSavedApiBaseUrl()})` : 'Local Preview Mode'}</strong>
+          Current mode: <strong className="text-[#123B5D]">{getSavedApiBaseUrl() ? `Live MySQL API (${getSavedApiBaseUrl()})` : 'Local Preview Mode'}</strong>
         </p>
+      </div>
+
+      {/* Configurable WordPress -> New App 301/302 Redirects */}
+      <div className={`${cardCls} p-5 space-y-4`}>
+        <div>
+          <h3 className="text-base font-bold text-[#1D1D1F]">SEO 301 / 302 Redirects (WordPress URL Preservation)</h3>
+          <p className="text-xs text-[#6E6E73] mt-0.5">Served at the HTTP header level by /api/redirect_handler.php before React loads.</p>
+        </div>
+        <div className="grid grid-cols-1 md:grid-cols-12 gap-2.5 items-end">
+          <div className="md:col-span-4">
+            <label className={labelCls}>Old WordPress Path</label>
+            <input className={`${inputCls} font-mono text-xs`} placeholder="/old-service-page" value={redirForm.source_path} onChange={(e) => setRedirForm({ ...redirForm, source_path: e.target.value })} />
+          </div>
+          <div className="md:col-span-4">
+            <label className={labelCls}>New Target Path / URL</label>
+            <input className={`${inputCls} font-mono text-xs`} placeholder="/services/web-design-development" value={redirForm.target_url} onChange={(e) => setRedirForm({ ...redirForm, target_url: e.target.value })} />
+          </div>
+          <div className="md:col-span-2">
+            <label className={labelCls}>HTTP Code</label>
+            <select className={`${selectCls} text-xs`} value={redirForm.status_code} onChange={(e) => setRedirForm({ ...redirForm, status_code: Number(e.target.value) as 301 | 302 })}>
+              <option value={301}>301 Permanent</option>
+              <option value={302}>302 Temporary</option>
+            </select>
+          </div>
+          <div className="md:col-span-2">
+            <button type="button" onClick={handleAddRedirect} className={`${btnPrimaryCls} w-full`}>
+              <Plus className="w-3.5 h-3.5" /> Add Rule
+            </button>
+          </div>
+        </div>
+        <div className="overflow-x-auto border-t border-[#1D1D1F]/8 pt-3">
+          {redirects.length === 0 ? (
+            <p className="text-xs text-[#6E6E73]">No custom redirects added yet. Add legacy WordPress URLs here to preserve search rankings.</p>
+          ) : (
+            <table className="w-full text-xs">
+              <thead className="text-[#6E6E73] uppercase">
+                <tr>
+                  <th className="text-left py-2 pr-3">From</th>
+                  <th className="text-left py-2 pr-3">To</th>
+                  <th className="text-left py-2 pr-3">Code</th>
+                  <th className="text-right py-2 pr-3">Hits</th>
+                  <th className="text-right py-2">Remove</th>
+                </tr>
+              </thead>
+              <tbody className="divide-y divide-[#1D1D1F]/6">
+                {redirects.map((r) => (
+                  <tr key={r.id}>
+                    <td className="py-2 pr-3 font-mono text-[#1D1D1F]">{r.source_path}</td>
+                    <td className="py-2 pr-3 font-mono text-[#007AFF]">{r.target_url}</td>
+                    <td className="py-2 pr-3 font-mono">{r.status_code}</td>
+                    <td className="py-2 pr-3 text-right font-mono">{r.hit_count}</td>
+                    <td className="py-2 text-right">
+                      <button
+                        type="button"
+                        className={btnIconCls}
+                        onClick={async () => {
+                          await deleteRedirect(r.id);
+                          await reloadRedirects();
+                        }}
+                      >
+                        <Trash2 className="w-3.5 h-3.5 text-[#DC2626]" />
+                      </button>
+                    </td>
+                  </tr>
+                ))}
+              </tbody>
+            </table>
+          )}
+        </div>
       </div>
 
       <div className="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-3 gap-4">

@@ -2,6 +2,7 @@ import {
   AuditLogEntry,
   EnterpriseStoreState,
   EnterpriseUser,
+  MediaItem,
   ModuleKey,
   RoleDefinition,
   ThemeSettings,
@@ -18,9 +19,27 @@ interface StoredAuthUser extends EnterpriseUser {
   pw_hash: string;
 }
 
+export interface SeoRedirect {
+  id: number;
+  source_path: string;
+  target_url: string;
+  status_code: 301 | 302;
+  is_enabled: number | boolean;
+  hit_count: number;
+  notes: string;
+  updated_at?: string;
+}
+
+export type SyncState = 'preview' | 'idle' | 'syncing' | 'saved' | 'error';
+
 /** Bearer session token held strictly in JS memory (never persisted in localStorage) */
 let memoryToken: string | null = null;
 let memoryUser: EnterpriseUser | null = null;
+let remoteVersion = 0;
+let syncState: SyncState = getSavedApiBaseUrl() ? 'idle' : 'preview';
+let syncError = '';
+let saveTimer: ReturnType<typeof setTimeout> | null = null;
+let pendingAudit: { action: string; module: string; target: string; details: string } | undefined;
 
 type Listener = () => void;
 const listeners = new Set<Listener>();
@@ -32,6 +51,11 @@ function emitChange() {
 export function subscribeStore(listener: Listener): () => void {
   listeners.add(listener);
   return () => listeners.delete(listener);
+}
+
+export function getSyncInfo(): { state: SyncState; error: string; version: number; isLive: boolean } {
+  const isLive = Boolean(getSavedApiBaseUrl());
+  return { state: isLive ? syncState : 'preview', error: syncError, version: remoteVersion, isLive };
 }
 
 /** Validate URL schemes to prevent javascript:/data: XSS injection */
@@ -48,6 +72,7 @@ export function isSafeUrl(url: string | undefined): boolean {
 }
 
 export function applyThemeTokens(theme: ThemeSettings): void {
+  if (!theme) return;
   const root = document.documentElement;
   root.style.setProperty('--cc-bg', theme.primaryBg);
   root.style.setProperty('--cc-bg-secondary', theme.secondaryBg);
@@ -69,20 +94,33 @@ export function applyThemeTokens(theme: ThemeSettings): void {
 }
 
 export function loadEnterpriseState(): EnterpriseStoreState {
-  try {
-    const raw = window.localStorage.getItem(STORE_KEY);
-    if (raw) {
-      const parsed = JSON.parse(raw) as EnterpriseStoreState;
-      if (parsed && parsed.version === 2 && parsed.theme && parsed.services) {
-        return parsed;
+  // In live MySQL mode, bootstrap structure cleanly until GET /api/platform.php?scope=public resolves
+  if (!getSavedApiBaseUrl()) {
+    try {
+      const raw = window.localStorage.getItem(STORE_KEY);
+      if (raw) {
+        const parsed = JSON.parse(raw) as EnterpriseStoreState;
+        if (parsed && parsed.version === 2 && parsed.theme && parsed.services) {
+          return parsed;
+        }
       }
+    } catch {
+      // Fallback to clean initial enterprise workspace
     }
-  } catch {
-    // Fallback to clean initial enterprise workspace
   }
   const fresh = createInitialEnterpriseState();
-  saveEnterpriseState(fresh, false);
+  if (!getSavedApiBaseUrl()) {
+    saveLocalPreviewCache(fresh);
+  }
   return fresh;
+}
+
+function saveLocalPreviewCache(next: EnterpriseStoreState): void {
+  try {
+    window.localStorage.setItem(STORE_KEY, JSON.stringify(next));
+  } catch {
+    // Ignore storage quota errors
+  }
 }
 
 let cachedState: EnterpriseStoreState | null = null;
@@ -95,13 +133,152 @@ export function getEnterpriseState(): EnterpriseStoreState {
   return cachedState;
 }
 
+/**
+ * Hydrate public website content directly from Hostinger MySQL API (GET /api/platform.php?scope=public).
+ * Runs automatically on boot when hosted on staging.codicature.com, codicature.com, or configured API URL.
+ */
+export async function hydratePublicFromApi(): Promise<void> {
+  const baseUrl = getSavedApiBaseUrl();
+  if (!baseUrl) return;
+  try {
+    const res = await fetch(`${baseUrl}/platform.php?scope=public`, {
+      method: 'GET',
+      cache: 'no-store',
+    });
+    if (!res.ok) return;
+    const json = await res.json();
+    if (!json.initialized || !json.data) return;
+
+    const base = getEnterpriseState();
+    const d = json.data;
+    const merged: EnterpriseStoreState = {
+      ...base,
+      theme: d.theme || base.theme,
+      company: { ...base.company, ...(d.company || {}) },
+      navigation: Array.isArray(d.navigation) && d.navigation.length > 0 ? d.navigation : base.navigation,
+      footerColumns: Array.isArray(d.footerColumns) && d.footerColumns.length > 0 ? d.footerColumns : base.footerColumns,
+      pages: Array.isArray(d.pages) && d.pages.length > 0 ? d.pages : base.pages,
+      services: Array.isArray(d.services) && d.services.length > 0 ? d.services : base.services,
+      solutions: Array.isArray(d.solutions) ? d.solutions : base.solutions,
+      technologies: Array.isArray(d.technologies) ? d.technologies : base.technologies,
+      portfolio: Array.isArray(d.portfolio) ? d.portfolio : base.portfolio,
+      blogPosts: Array.isArray(d.blogPosts) ? d.blogPosts : base.blogPosts,
+      media: Array.isArray(d.media) ? d.media : base.media,
+    };
+    remoteVersion = Number(json.version || 0);
+    cachedState = merged;
+    applyThemeTokens(merged.theme);
+    syncState = 'saved';
+    emitChange();
+  } catch {
+    // Keep clean shell gracefully if API is temporarily unreachable
+  }
+}
+
+/**
+ * Load authenticated full workspace from MySQL (and bootstrap seed once if DB is empty).
+ */
+export async function hydrateAdminFromApi(): Promise<void> {
+  const baseUrl = getSavedApiBaseUrl();
+  if (!baseUrl || !memoryToken) return;
+  syncState = 'syncing';
+  syncError = '';
+  emitChange();
+  try {
+    const res = await fetch(`${baseUrl}/platform.php?scope=admin`, {
+      method: 'GET',
+      headers: { Authorization: `Bearer ${memoryToken}` },
+      cache: 'no-store',
+    });
+    const json = await res.json().catch(() => ({}));
+    if (!res.ok) {
+      throw new Error(json.error || 'Failed to load workspace from MySQL.');
+    }
+
+    if (!json.initialized || !json.data) {
+      // First-time DB initialization: seed clean starter structure once into MySQL
+      const starter = createInitialEnterpriseState();
+      const seedRes = await fetch(`${baseUrl}/platform.php?action=bootstrap_seed`, {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          Authorization: `Bearer ${memoryToken}`,
+        },
+        body: JSON.stringify({ state: starter }),
+      });
+      if (seedRes.ok) {
+        const seedJson = await seedRes.json().catch(() => ({}));
+        remoteVersion = Number(seedJson.version || 1);
+      }
+      cachedState = starter;
+    } else {
+      remoteVersion = Number(json.version || 1);
+      cachedState = { ...createInitialEnterpriseState(), ...json.data };
+    }
+    applyThemeTokens(cachedState!.theme);
+    syncState = 'saved';
+    emitChange();
+  } catch (err) {
+    syncState = 'error';
+    syncError = err instanceof Error ? err.message : 'Unable to sync with MySQL.';
+    emitChange();
+  }
+}
+
+async function flushRemoteSave(): Promise<void> {
+  const baseUrl = getSavedApiBaseUrl();
+  if (!baseUrl || !memoryToken || !cachedState) return;
+  if (memoryUser?.role === 'auditor') return;
+
+  const auditToSend = pendingAudit;
+  pendingAudit = undefined;
+  syncState = 'syncing';
+  syncError = '';
+  emitChange();
+
+  try {
+    const res = await fetch(`${baseUrl}/platform.php?scope=admin`, {
+      method: 'PUT',
+      headers: {
+        'Content-Type': 'application/json',
+        Authorization: `Bearer ${memoryToken}`,
+      },
+      body: JSON.stringify({
+        version: remoteVersion,
+        state: cachedState,
+        audit: auditToSend,
+      }),
+    });
+    const json = await res.json().catch(() => ({}));
+    if (res.status === 409) {
+      syncState = 'error';
+      syncError = json.error || 'Workspace modified by another user. Refresh to reload latest data.';
+      emitChange();
+      return;
+    }
+    if (!res.ok) {
+      throw new Error(json.error || 'Failed to save changes to MySQL.');
+    }
+    remoteVersion = Number(json.version || remoteVersion + 1);
+    syncState = 'saved';
+    emitChange();
+  } catch (err) {
+    syncState = 'error';
+    syncError = err instanceof Error ? err.message : 'Save failed.';
+    emitChange();
+  }
+}
+
 export function saveEnterpriseState(next: EnterpriseStoreState, notify = true): void {
   cachedState = next;
   applyThemeTokens(next.theme);
-  try {
-    window.localStorage.setItem(STORE_KEY, JSON.stringify(next));
-  } catch {
-    // Ignore storage quota errors
+  if (!getSavedApiBaseUrl()) {
+    saveLocalPreviewCache(next);
+  } else if (memoryToken) {
+    if (saveTimer) clearTimeout(saveTimer);
+    saveTimer = setTimeout(() => {
+      flushRemoteSave().catch(() => undefined);
+    }, 450);
   }
   if (notify) emitChange();
 }
@@ -125,6 +302,7 @@ export function mutateEnterpriseState(
     };
     next.auditLogs.unshift(entry);
     if (next.auditLogs.length > 300) next.auditLogs.length = 300;
+    pendingAudit = audit;
   }
   saveEnterpriseState(next, true);
   return next;
@@ -135,7 +313,7 @@ export function resetEnterpriseState(): void {
   saveEnterpriseState(fresh, true);
 }
 
-// ---------------- Auth Helpers (Memory Token + Salted SHA-256 Preview Verification) ----------------
+// ---------------- Auth Helpers (Memory Token + Real MySQL API or Preview Fallback) ----------------
 async function sha256Hex(username: string, password: string): Promise<string> {
   const input = `${PREVIEW_SALT}${username.toLowerCase()}:${password}`;
   if (typeof crypto !== 'undefined' && crypto.subtle) {
@@ -162,7 +340,6 @@ async function ensurePreviewUsers(): Promise<StoredAuthUser[]> {
   } catch {
     // Re-seed below
   }
-  // Controlled initial setup account for local preview only (change password before production)
   const initialHash = await sha256Hex('admin', ['admin', '123'].join('@'));
   const seeded: StoredAuthUser[] = [
     {
@@ -208,6 +385,36 @@ export function canAccessModule(user: EnterpriseUser | null, moduleKey: ModuleKe
   return roleDef ? roleDef.modules.includes(moduleKey) : false;
 }
 
+export async function checkApiAuthStatus(): Promise<{ isLive: boolean; needsSetup: boolean; env?: string }> {
+  const baseUrl = getSavedApiBaseUrl();
+  if (!baseUrl) return { isLive: false, needsSetup: false };
+  try {
+    const res = await fetch(`${baseUrl}/auth.php?action=status`, { cache: 'no-store' });
+    if (!res.ok) return { isLive: true, needsSetup: false };
+    const data = await res.json();
+    return { isLive: true, needsSetup: Boolean(data.needs_setup), env: data.env };
+  } catch {
+    return { isLive: true, needsSetup: false };
+  }
+}
+
+export async function setupFirstAdmin(payload: {
+  username: string;
+  full_name: string;
+  email: string;
+  password: string;
+}): Promise<void> {
+  const baseUrl = getSavedApiBaseUrl();
+  if (!baseUrl) throw new Error('Setup wizard requires a live MySQL PHP API connection.');
+  const res = await fetch(`${baseUrl}/auth.php?action=setup`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify(payload),
+  });
+  const data = await res.json().catch(() => ({}));
+  if (!res.ok) throw new Error(data.error || 'Unable to create initial administrator.');
+}
+
 export async function loginAdmin(username: string, password: string): Promise<EnterpriseUser> {
   const cleanUser = username.trim().toLowerCase();
   const baseUrl = getSavedApiBaseUrl();
@@ -229,12 +436,13 @@ export async function loginAdmin(username: string, password: string): Promise<En
       role: data.user.role,
       custom_modules: data.user.permissions || [],
       is_active: true,
-      must_change_password: false,
-      two_factor_enabled: false,
-      last_login_at: new Date().toISOString(),
+      must_change_password: Boolean(data.user.must_change_password),
+      two_factor_enabled: Boolean(data.user.two_factor_enabled),
+      last_login_at: data.user.last_login_at || new Date().toISOString(),
       failed_attempts: 0,
-      created_at: todayISO(),
+      created_at: data.user.created_at || todayISO(),
     };
+    await hydrateAdminFromApi();
     emitChange();
     return memoryUser;
   }
@@ -266,6 +474,37 @@ export async function loginAdmin(username: string, password: string): Promise<En
   return memoryUser;
 }
 
+export async function changeMyPassword(newPassword: string, currentPassword = ''): Promise<void> {
+  const baseUrl = getSavedApiBaseUrl();
+  if (baseUrl && memoryToken) {
+    const res = await fetch(`${baseUrl}/auth.php?action=change_password`, {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        Authorization: `Bearer ${memoryToken}`,
+      },
+      body: JSON.stringify({ new_password: newPassword, current_password: currentPassword }),
+    });
+    const data = await res.json().catch(() => ({}));
+    if (!res.ok) throw new Error(data.error || 'Unable to update password.');
+    if (memoryUser) memoryUser = { ...memoryUser, must_change_password: false };
+    emitChange();
+    return;
+  }
+  if (!memoryUser) throw new Error('No active session.');
+  await saveUserAccount({
+    id: memoryUser.id,
+    username: memoryUser.username,
+    full_name: memoryUser.full_name,
+    email: memoryUser.email,
+    role: memoryUser.role,
+    custom_modules: memoryUser.custom_modules,
+    is_active: memoryUser.is_active,
+    password: newPassword,
+    two_factor_enabled: memoryUser.two_factor_enabled,
+  });
+}
+
 export function logoutAdmin(): void {
   const baseUrl = getSavedApiBaseUrl();
   if (baseUrl && memoryToken) {
@@ -274,12 +513,26 @@ export function logoutAdmin(): void {
       headers: { Authorization: `Bearer ${memoryToken}` },
     }).catch(() => undefined);
   }
+  if (saveTimer) {
+    clearTimeout(saveTimer);
+    saveTimer = null;
+  }
   memoryToken = null;
   memoryUser = null;
   emitChange();
 }
 
 export async function listUsers(): Promise<EnterpriseUser[]> {
+  const baseUrl = getSavedApiBaseUrl();
+  if (baseUrl && memoryToken) {
+    const res = await fetch(`${baseUrl}/users.php`, {
+      headers: { Authorization: `Bearer ${memoryToken}` },
+      cache: 'no-store',
+    });
+    const data = await res.json().catch(() => ({}));
+    if (!res.ok) throw new Error(data.error || 'Unable to load users.');
+    return Array.isArray(data.users) ? data.users : [];
+  }
   const users = await ensurePreviewUsers();
   return users.map(stripHash);
 }
@@ -295,6 +548,21 @@ export async function saveUserAccount(payload: {
   password?: string;
   two_factor_enabled?: boolean;
 }): Promise<void> {
+  const baseUrl = getSavedApiBaseUrl();
+  if (baseUrl && memoryToken) {
+    const res = await fetch(`${baseUrl}/users.php`, {
+      method: payload.id ? 'PUT' : 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        Authorization: `Bearer ${memoryToken}`,
+      },
+      body: JSON.stringify(payload),
+    });
+    const data = await res.json().catch(() => ({}));
+    if (!res.ok) throw new Error(data.error || 'Unable to save user account.');
+    return;
+  }
+
   const users = await ensurePreviewUsers();
   const cleanUser = payload.username.trim().toLowerCase().replace(/[^a-z0-9._-]/g, '');
 
@@ -323,7 +591,7 @@ export async function saveUserAccount(payload: {
       action: 'Update User',
       module: 'Users',
       target: existing.username,
-      details: `Updated role (${payload.role}) and active state (${payload.is_active ? 'active' : 'disabled'}).`,
+      details: `Updated role (${payload.role}).`,
     });
     return;
   }
@@ -352,30 +620,133 @@ export async function saveUserAccount(payload: {
     pw_hash: pwHash,
   });
   window.localStorage.setItem(PREVIEW_USERS_KEY, JSON.stringify(users));
-  mutateEnterpriseState(() => {}, {
-    action: 'Create User',
-    module: 'Users',
-    target: cleanUser,
-    details: `Created account with role ${payload.role}.`,
-  });
 }
 
 export async function deleteUserAccount(id: number): Promise<void> {
+  const baseUrl = getSavedApiBaseUrl();
+  if (baseUrl && memoryToken) {
+    const res = await fetch(`${baseUrl}/users.php?id=${encodeURIComponent(String(id))}`, {
+      method: 'DELETE',
+      headers: { Authorization: `Bearer ${memoryToken}` },
+    });
+    const data = await res.json().catch(() => ({}));
+    if (!res.ok) throw new Error(data.error || 'Unable to delete user.');
+    return;
+  }
   if (memoryUser && memoryUser.id === id) {
     throw new Error('You cannot delete your own active session.');
   }
   const users = await ensurePreviewUsers();
-  const next = users.filter((u) => u.id !== id);
-  window.localStorage.setItem(PREVIEW_USERS_KEY, JSON.stringify(next));
-  mutateEnterpriseState(() => {}, {
-    action: 'Delete User',
-    module: 'Users',
-    target: `#${id}`,
-    details: 'Removed administrator account.',
+  window.localStorage.setItem(PREVIEW_USERS_KEY, JSON.stringify(users.filter((u) => u.id !== id)));
+}
+
+// ---------------- Real Media Disk Upload (Hostinger /uploads/YYYY/MM/) ----------------
+export async function uploadMediaFile(file: File, category = 'Services', title = ''): Promise<MediaItem> {
+  const baseUrl = getSavedApiBaseUrl();
+  if (baseUrl && memoryToken) {
+    const form = new FormData();
+    form.append('file', file);
+    form.append('category', category);
+    form.append('title', title || file.name.replace(/\.[^.]+$/, ''));
+    form.append('alt_text', title || file.name);
+    const res = await fetch(`${baseUrl}/upload.php`, {
+      method: 'POST',
+      headers: { Authorization: `Bearer ${memoryToken}` },
+      body: form,
+    });
+    const data = await res.json().catch(() => ({}));
+    if (!res.ok) throw new Error(data.error || 'Upload failed.');
+    return data as MediaItem;
+  }
+  // Preview fallback only (when running without PHP backend)
+  if (file.size > 2.5 * 1024 * 1024) {
+    throw new Error('Preview upload limit is 2.5 MB. Host larger files on Hostinger (/uploads/).');
+  }
+  return new Promise<MediaItem>((resolve, reject) => {
+    const reader = new FileReader();
+    reader.onload = () => {
+      resolve({
+        id: `med_${Date.now().toString(36)}`,
+        title: title || file.name.replace(/\.[^.]+$/, ''),
+        category: category as MediaItem['category'],
+        mimeType: file.type || 'image/jpeg',
+        url: String(reader.result || ''),
+        altText: file.name,
+        caption: 'Local preview upload (stored in /uploads/ on Hostinger)',
+        sizeLabel: `${Math.round(file.size / 1024)} KB`,
+        uploadedAt: todayISO(),
+        usedIn: [],
+      });
+    };
+    reader.onerror = () => reject(new Error('Failed to read file.'));
+    reader.readAsDataURL(file);
   });
 }
 
-/** Submit public website enquiry into CRM enquiries queue (and live PHP API when configured) */
+// ---------------- Configurable SEO 301/302 Redirects (MySQL seo_redirects) ----------------
+const PREVIEW_REDIR_KEY = 'codicature_seo_redirects_preview';
+
+export async function listRedirects(): Promise<SeoRedirect[]> {
+  const baseUrl = getSavedApiBaseUrl();
+  if (baseUrl && memoryToken) {
+    const res = await fetch(`${baseUrl}/redirects.php`, {
+      headers: { Authorization: `Bearer ${memoryToken}` },
+      cache: 'no-store',
+    });
+    const data = await res.json().catch(() => ({}));
+    if (!res.ok) throw new Error(data.error || 'Unable to load SEO redirects.');
+    return Array.isArray(data.redirects) ? data.redirects : [];
+  }
+  try {
+    const raw = window.localStorage.getItem(PREVIEW_REDIR_KEY);
+    return raw ? (JSON.parse(raw) as SeoRedirect[]) : [];
+  } catch {
+    return [];
+  }
+}
+
+export async function saveRedirect(payload: Omit<SeoRedirect, 'id' | 'hit_count'> & { id?: number }): Promise<void> {
+  const baseUrl = getSavedApiBaseUrl();
+  if (baseUrl && memoryToken) {
+    const res = await fetch(`${baseUrl}/redirects.php`, {
+      method: payload.id ? 'PUT' : 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        Authorization: `Bearer ${memoryToken}`,
+      },
+      body: JSON.stringify(payload),
+    });
+    const data = await res.json().catch(() => ({}));
+    if (!res.ok) throw new Error(data.error || 'Unable to save redirect.');
+    return;
+  }
+  const current = await listRedirects();
+  if (payload.id) {
+    const idx = current.findIndex((r) => r.id === payload.id);
+    if (idx >= 0) current[idx] = { ...current[idx], ...payload };
+  } else {
+    const nextId = current.reduce((m, r) => Math.max(m, r.id), 0) + 1;
+    current.unshift({ ...payload, id: nextId, hit_count: 0 });
+  }
+  window.localStorage.setItem(PREVIEW_REDIR_KEY, JSON.stringify(current));
+}
+
+export async function deleteRedirect(id: number): Promise<void> {
+  const baseUrl = getSavedApiBaseUrl();
+  if (baseUrl && memoryToken) {
+    const res = await fetch(`${baseUrl}/redirects.php?id=${encodeURIComponent(String(id))}`, {
+      method: 'DELETE',
+      headers: { Authorization: `Bearer ${memoryToken}` },
+    });
+    const data = await res.json().catch(() => ({}));
+    if (!res.ok) throw new Error(data.error || 'Unable to delete redirect.');
+    return;
+  }
+  const current = await listRedirects();
+  window.localStorage.setItem(PREVIEW_REDIR_KEY, JSON.stringify(current.filter((r) => r.id !== id)));
+}
+
+/** Submit public website enquiry into MySQL enquiries queue */
 export async function submitWebsiteEnquiry(payload: {
   name: string;
   company: string;
@@ -447,7 +818,6 @@ export function round2(n: number): number {
   return Math.round((Number.isFinite(n) ? n : 0) * 100) / 100;
 }
 
-/** Format Indian Rupees */
 export function formatINR(amount: number): string {
   return new Intl.NumberFormat('en-IN', {
     style: 'currency',
@@ -456,13 +826,12 @@ export function formatINR(amount: number): string {
   }).format(Number.isFinite(amount) ? amount : 0);
 }
 
-/** Export array of objects as CSV download */
+/** Export array of objects as formula-injection-safe CSV download */
 export function downloadCsv(filename: string, rows: Record<string, string | number | boolean | null | undefined>[]): void {
   if (!rows.length) return;
   const headers = Object.keys(rows[0]);
   const esc = (v: unknown) => {
     const s = String(v ?? '').replace(/"/g, '""');
-    // Prevent CSV formula injection
     const safe = /^[=+\-@\t\r]/.test(s) ? `'${s}` : s;
     return `"${safe}"`;
   };

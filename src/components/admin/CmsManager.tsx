@@ -35,7 +35,7 @@ import {
   TechnologyItem,
 } from '../../types/enterprise';
 import { DEFAULT_THEME } from '../../data/cmsDefaults';
-import { isSafeUrl, mutateEnterpriseState } from '../../services/platformStore';
+import { isSafeUrl, mutateEnterpriseState, uploadMediaFile } from '../../services/platformStore';
 import { todayISO } from '../../utils/formatters';
 import { SafeImage } from '../SafeImage';
 import {
@@ -1789,35 +1789,22 @@ export function MediaLibraryPanel({ state }: { state: EnterpriseStoreState }) {
       `${m.title} ${m.altText} ${m.category}`.toLowerCase().includes(search.toLowerCase())
   );
 
-  const handleFile = (e: React.ChangeEvent<HTMLInputElement>) => {
+  const handleFile = async (e: React.ChangeEvent<HTMLInputElement>) => {
     const file = e.target.files?.[0];
     if (!file) return;
-    if (file.size > 2.5 * 1024 * 1024) {
-      setNotice({ type: 'error', text: 'Preview upload limit is 2.5 MB. Host larger files in /uploads/ on Hostinger.' });
-      return;
-    }
-    const reader = new FileReader();
-    reader.onload = () => {
+    try {
+      const uploaded = await uploadMediaFile(file, catFilter === 'All' ? 'Services' : catFilter);
       mutateEnterpriseState(
         (d) => {
-          d.media.unshift({
-            id: uid('med'),
-            title: file.name.replace(/\.[^.]+$/, ''),
-            category: 'Services',
-            mimeType: file.type || 'image/jpeg',
-            url: String(reader.result || ''),
-            altText: file.name,
-            caption: 'Uploaded via Media Manager (store on /uploads/ for production)',
-            sizeLabel: `${Math.round(file.size / 1024)} KB`,
-            uploadedAt: todayISO(),
-            usedIn: [],
-          });
+          d.media.unshift(uploaded);
         },
-        { action: 'Upload Media', module: 'Media', target: file.name, details: 'Added image asset.' }
+        { action: 'Upload Media', module: 'Media', target: uploaded.url, details: `Uploaded ${file.name}` }
       );
-      setNotice({ type: 'success', text: `Uploaded "${file.name}".` });
-    };
-    reader.readAsDataURL(file);
+      setNotice({ type: 'success', text: `Uploaded "${file.name}" (${uploaded.sizeLabel}).` });
+    } catch (err) {
+      setNotice({ type: 'error', text: err instanceof Error ? err.message : 'Upload failed.' });
+    }
+    e.target.value = '';
   };
 
   const handleAddUrl = () => {

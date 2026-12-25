@@ -607,7 +607,7 @@ CREATE TABLE IF NOT EXISTS payments (
 
 CREATE TABLE IF NOT EXISTS payment_allocations (
   id BIGINT UNSIGNED AUTO_INCREMENT PRIMARY KEY,
-  payment_id INT UNSIGNED NOT NULL,
+  payment_id BIGINT UNSIGNED NOT NULL,
   invoice_id INT UNSIGNED NOT NULL,
   allocated_amount DECIMAL(14, 2) NOT NULL,
   CONSTRAINT fk_pa_pay FOREIGN KEY (payment_id) REFERENCES payments(id) ON DELETE CASCADE,
@@ -716,5 +716,39 @@ INSERT INTO roles (id, name, description, is_system) VALUES
 ('tech_support', 'Technical Support', 'Projects, tickets, AMCs, subscriptions, and renewals.', 1),
 ('auditor', 'Read-Only Auditor', 'Read-only access to reports, finance records, and audit logs.', 1)
 ON DUPLICATE KEY UPDATE name = VALUES(name);
+
+-- -----------------------------------------------------------------------------
+-- 6. PRODUCTION WORKSPACE SYNC, SEO 301 REDIRECTS & MIGRATIONS
+-- -----------------------------------------------------------------------------
+CREATE TABLE IF NOT EXISTS workspace_store (
+  id TINYINT UNSIGNED PRIMARY KEY,
+  version INT UNSIGNED NOT NULL DEFAULT 1,
+  payload_json LONGTEXT NOT NULL,
+  updated_by VARCHAR(120) DEFAULT 'system',
+  updated_at TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP ON UPDATE CURRENT_TIMESTAMP
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci;
+
+CREATE TABLE IF NOT EXISTS seo_redirects (
+  id INT UNSIGNED AUTO_INCREMENT PRIMARY KEY,
+  source_path VARCHAR(255) NOT NULL UNIQUE,
+  target_url VARCHAR(500) NOT NULL,
+  status_code SMALLINT UNSIGNED NOT NULL DEFAULT 301,
+  is_enabled TINYINT(1) NOT NULL DEFAULT 1,
+  hit_count INT UNSIGNED NOT NULL DEFAULT 0,
+  notes VARCHAR(255) DEFAULT '',
+  created_at TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP,
+  updated_at TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP ON UPDATE CURRENT_TIMESTAMP,
+  INDEX idx_redir_enabled (is_enabled)
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci;
+
+CREATE TABLE IF NOT EXISTS schema_migrations (
+  filename VARCHAR(160) PRIMARY KEY,
+  applied_at TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci;
+
+INSERT INTO schema_migrations (filename) VALUES
+('001_initial_enterprise_schema.sql'),
+('002_workspace_store_and_seo_redirects.sql')
+ON DUPLICATE KEY UPDATE filename = VALUES(filename);
 
 SET FOREIGN_KEY_CHECKS = 1;

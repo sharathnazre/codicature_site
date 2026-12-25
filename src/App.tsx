@@ -1,5 +1,5 @@
 import { useCallback, useEffect, useMemo, useState } from 'react';
-import { getEnterpriseState, subscribeStore } from './services/platformStore';
+import { getEnterpriseState, hydratePublicFromApi, subscribeStore } from './services/platformStore';
 import { SiteNavbar } from './components/public/SiteNavbar';
 import { SiteFooter } from './components/public/SiteFooter';
 import { SectionRenderer } from './components/public/SectionRenderer';
@@ -56,6 +56,7 @@ export function App() {
   const [storeState, setStoreState] = useState(() => getEnterpriseState());
 
   useEffect(() => {
+    hydratePublicFromApi().catch(() => undefined);
     return subscribeStore(() => {
       setStoreState(getEnterpriseState());
     });

@@ -3,28 +3,47 @@ declare(strict_types=1);
 
 /**
  * Dynamic XML Sitemap Generator (/api/sitemap.php)
- * Outputs clean SEO sitemap referencing published pages, services, and insights.
+ * Derives base URL from .env APP_URL or active request host (zero hardcoded domains).
+ * Never includes /admin or unpublished drafts.
  */
 
+require_once __DIR__ . '/env.php';
 require_once __DIR__ . '/db.php';
 
 header('Content-Type: application/xml; charset=UTF-8');
-$base = 'https://codicature.com';
-$urls = ['/', '/services', '/solutions', '/technologies', '/work', '/about', '/insights', '/contact'];
+$base = resolveAppUrl();
+$urls = ['/', '/services', '/solutions', '/technologies', '/work', '/insights', '/contact'];
 
 try {
     $pdo = getDb();
-    foreach ($pdo->query('SELECT slug FROM pages WHERE status = "published" AND deleted_at IS NULL') as $r) {
-        $urls[] = $r['slug'] === 'home' ? '/' : '/' . rawurlencode((string)$r['slug']);
-    }
-    foreach ($pdo->query('SELECT slug FROM services WHERE is_published = 1') as $r) {
-        $urls[] = '/services/' . rawurlencode((string)$r['slug']);
-    }
-    foreach ($pdo->query('SELECT slug FROM blog_posts WHERE status = "published"') as $r) {
-        $urls[] = '/insights/' . rawurlencode((string)$r['slug']);
+    $wsRow = $pdo->query('SELECT payload_json FROM workspace_store WHERE id = 1')->fetch();
+    if ($wsRow) {
+        $ws = json_decode((string)$wsRow['payload_json'], true);
+        if (is_array($ws)) {
+            foreach (($ws['pages'] ?? []) as $p) {
+                if (($p['status'] ?? '') === 'published' && !empty($p['slug'])) {
+                    $urls[] = $p['slug'] === 'home' ? '/' : '/' . rawurlencode((string)$p['slug']);
+                }
+            }
+            foreach (($ws['services'] ?? []) as $s) {
+                if (!empty($s['published']) && !empty($s['slug'])) {
+                    $urls[] = '/services/' . rawurlencode((string)$s['slug']);
+                }
+            }
+            foreach (($ws['portfolio'] ?? []) as $pr) {
+                if (!empty($pr['published']) && !empty($pr['approvedForPublic']) && !empty($pr['slug'])) {
+                    $urls[] = '/work/' . rawurlencode((string)$pr['slug']);
+                }
+            }
+            foreach (($ws['blogPosts'] ?? []) as $bp) {
+                if (($bp['status'] ?? '') === 'published' && !empty($bp['slug'])) {
+                    $urls[] = '/insights/' . rawurlencode((string)$bp['slug']);
+                }
+            }
+        }
     }
 } catch (Throwable $e) {
-    // Emit static core routes cleanly if DB is not initialized yet
+    // Emit core routes cleanly even before initial DB seed
 }
 
 $urls = array_values(array_unique($urls));

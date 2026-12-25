@@ -1,58 +1,36 @@
 /**
- * codiCature Central API Configuration
+ * codiCature Central URL-Agnostic API Configuration
  *
- * Set API_BASE_URL to your live Hostinger PHP REST API folder
- * (for example: 'https://codicature.com/api').
+ * Production / Staging behavior (staging.codicature.com, codicature.com, any custom domain):
+ *   Automatically uses same-origin relative path `/api` — ZERO hardcoded domains!
+ *   Promote from staging.codicature.com -> codicature.com without rebuilding or changing code.
  *
- * Leave empty ('') or set USE_MOCK_FALLBACK = true to preview and test
- * the full portal with local sample data inside AI Studio before deploying.
+ * Optional override:
+ *   Set VITE_API_BASE_URL at build time, or configure inside Admin -> Hostinger Setup.
+ *
+ * Local preview behavior (localhost / AI Studio preview without PHP):
+ *   Detects non-PHP preview host and enables safe preview mode only if no API URL is set.
  */
 
-export const DEFAULT_API_BASE_URL =
-  import.meta.env.VITE_API_BASE_URL || '';
-
-export const API_CONFIG = {
-  /** Base URL for Hostinger PHP REST API, without trailing slash */
-  baseUrl: DEFAULT_API_BASE_URL.replace(/\/+$/, ''),
-
-  /** Automatically fall back to sample preview data when no API URL is configured */
-  useMockFallback: true,
-
-  /** Endpoints relative to baseUrl */
-  endpoints: {
-    auth: '/auth.php',
-    dashboard: '/dashboard.php',
-    clients: '/clients.php',
-    services: '/services.php',
-    renewals: '/renewals.php',
-    notifications: '/notifications.php',
-    quotations: '/quotations.php',
-    invoices: '/invoices.php',
-    settings: '/settings.php',
-    users: '/users.php',
-  },
-
-  /** Seller entity details for Indian GST Tax Invoice calculation (33 = Tamil Nadu) */
-  seller: {
-    legalName: 'codiCature Technologies',
-    brandName: 'codiCature',
-    domain: 'codicature.com',
-    email: 'hello@codicature.com',
-    phone: '+91 44 4812 9400',
-    gstin: '33AAFCC0000A1Z5',
-    stateCode: '33',
-    stateName: 'Tamil Nadu',
-    address: 'No. 42, OMR IT Corridor, Perungudi, Chennai, Tamil Nadu 600096',
-    branch: 'Peelamedu Tech Park, Avinashi Road, Coimbatore 641004',
-    bankName: 'HDFC Bank Ltd — Perungudi Branch',
-    accountNo: '50200084912340',
-    ifsc: 'HDFC0001842',
-    upiId: 'codicature@hdfcbank',
-  },
-};
+export const DEFAULT_API_BASE_URL = (import.meta.env.VITE_API_BASE_URL || '').trim().replace(/\/+$/, '');
 
 const STORAGE_URL_KEY = 'codicature_api_base_url';
 
+export function isPreviewHost() {
+  if (typeof window === 'undefined') return true;
+  const host = window.location.hostname || '';
+  return (
+    host === 'localhost' ||
+    host === '127.0.0.1' ||
+    host.endsWith('.run.app') ||
+    host.endsWith('.googleusercontent.com')
+  );
+}
+
+/**
+ * Returns the active PHP REST API base URL without trailing slash, or '' if running
+ * in pure client preview mode (localhost / AI Studio without a configured API URL).
+ */
 export function getSavedApiBaseUrl() {
   try {
     const saved = window.localStorage.getItem(STORAGE_URL_KEY);
@@ -62,7 +40,14 @@ export function getSavedApiBaseUrl() {
   } catch {
     // Ignore storage access errors
   }
-  return API_CONFIG.baseUrl;
+  if (DEFAULT_API_BASE_URL) {
+    return DEFAULT_API_BASE_URL;
+  }
+  // On any real hosted domain (staging.codicature.com, codicature.com, etc.), default to same-origin /api
+  if (!isPreviewHost()) {
+    return '/api';
+  }
+  return '';
 }
 
 export function setSavedApiBaseUrl(url) {
@@ -78,3 +63,16 @@ export function setSavedApiBaseUrl(url) {
   }
   return normalized;
 }
+
+export const API_CONFIG = {
+  endpoints: {
+    auth: '/auth.php',
+    platform: '/platform.php',
+    upload: '/upload.php',
+    redirects: '/redirects.php',
+    users: '/users.php',
+    backup: '/backup.php',
+    migrate: '/migrate.php',
+    sitemap: '/sitemap.php',
+  },
+};

@@ -2,28 +2,33 @@
 declare(strict_types=1);
 
 /**
- * codiCature Automated Renewal Scanner (Hostinger Cron Job)
+ * codiCature Enterprise Renewal & Notification Cron Job (/api/cron_renewals.php)
  *
- * Recommended Hostinger hPanel Cron Command (daily at 09:00 IST):
- *   /usr/bin/php /home/u123456789/domains/codicature.com/public_html/api/cron_renewals.php
+ * Hostinger Business hPanel -> Advanced -> Cron Jobs (daily at 09:00 IST / 03:30 UTC):
+ *   /usr/bin/php /home/uXXXXXXXXX/domains/codicature.com/public_html/api/cron_renewals.php
  *
- * HTTP execution is disabled unless CODICATURE_CRON_SECRET is set and sent
- * via the X-Cron-Secret header (or called with a valid admin Bearer token).
+ * Staging cron (disable outbound email via SMTP_ENABLED=false in staging .env):
+ *   /usr/bin/php /home/uXXXXXXXXX/domains/staging.codicature.com/public_html/api/cron_renewals.php
+ *
+ * HTTP execution is locked unless CRON_SECRET is set and supplied via X-Cron-Secret
+ * OR called with a valid admin Bearer token.
+ * NOTE: This job NEVER automatically marks a vendor renewal complete!
  */
 
+require_once __DIR__ . '/env.php';
 require_once __DIR__ . '/db.php';
 require_once __DIR__ . '/auth_helper.php';
 
 $isCli = PHP_SAPI === 'cli';
+$config = require __DIR__ . '/config.php';
+@date_default_timezone_set($config['timezone'] ?? 'Asia/Kolkata');
 
 if (!$isCli) {
     require_once __DIR__ . '/cors.php';
-    $config = require __DIR__ . '/config.php';
     $expectedSecret = (string)($config['cron_secret'] ?? '');
     $providedSecret = (string)($_SERVER['HTTP_X_CRON_SECRET'] ?? '');
-
     if ($expectedSecret !== '' && hash_equals($expectedSecret, $providedSecret)) {
-        // Authorized via secret header
+        // Authorized via CRON_SECRET
     } else {
         requireAuth();
     }
@@ -31,94 +36,118 @@ if (!$isCli) {
 
 $pdo = getDb();
 $today = new DateTime('today');
-$windows = [30, 15, 7, 1];
+$windows = [60, 30, 15, 7, 3, 1, 0];
 $loggedCount = 0;
-$updatedCount = 0;
+$emailedCount = 0;
+$skippedDup = 0;
+
+function sendConfiguredEmail(array $smtp, string $to, string $subject, string $body): bool
+{
+    if (empty($smtp['enabled']) || !filter_var($to, FILTER_VALIDATE_EMAIL)) {
+        return false;
+    }
+    $fromEmail = (string)($smtp['from_email'] ?? 'info@codicature.com');
+    $fromName = (string)($smtp['from_name'] ?? 'codiCature');
+    $headers = [
+        'MIME-Version: 1.0',
+        'Content-Type: text/plain; charset=UTF-8',
+        'From: ' . $fromName . ' <' . $fromEmail . '>',
+        'Reply-To: ' . $fromEmail,
+        'X-Mailer: codiCature-Enterprise',
+    ];
+    return @mail($to, $subject, $body, implode("\r\n", $headers));
+}
 
 try {
-    $services = $pdo->query(
-        'SELECT s.id, s.client_id, s.service_name, s.expiry_date, s.charge_inr, s.auto_renew, s.status,
-                c.company_name, c.contact_person, c.email, c.phone
-         FROM client_services s
-         INNER JOIN clients c ON c.id = s.client_id'
-    )->fetchAll();
+    $wsRow = $pdo->query('SELECT payload_json FROM workspace_store WHERE id = 1')->fetch();
+    $subscriptions = [];
+    $clientsById = [];
+    $internalRecipient = (string)($config['smtp']['from_email'] ?? 'info@codicature.com');
 
-    $updateStatusStmt = $pdo->prepare('UPDATE client_services SET status = :status WHERE id = :id');
-    $checkDupStmt = $pdo->prepare(
+    if ($wsRow) {
+        $ws = json_decode((string)$wsRow['payload_json'], true);
+        if (is_array($ws)) {
+            $subscriptions = is_array($ws['subscriptions'] ?? null) ? $ws['subscriptions'] : [];
+            foreach (($ws['clients'] ?? []) as $c) {
+                $clientsById[(int)($c['id'] ?? 0)] = $c;
+            }
+            if (!empty($ws['company']['email'])) {
+                $internalRecipient = (string)$ws['company']['email'];
+            }
+        }
+    }
+
+    $dupCheck = $pdo->prepare(
         'SELECT COUNT(*) FROM notification_logs
-         WHERE service_id = :sid AND trigger_window = :win AND DATE(sent_at) = CURDATE()'
+         WHERE event_type = :evt AND recipient = :rec AND subject = :subj AND DATE(sent_at) = CURDATE()'
     );
-    $insertLogStmt = $pdo->prepare(
-        'INSERT INTO notification_logs (service_id, client_id, channel, recipient, subject, message, trigger_window, status)
-         VALUES (:sid, :cid, :channel, :recipient, :subject, :message, :win, :status)'
+    $insertLog = $pdo->prepare(
+        'INSERT INTO notification_logs (channel, recipient, subject, message, event_type, status, error_reason)
+         VALUES (:ch, :rec, :subj, :msg, :evt, :st, :err)'
     );
 
-    foreach ($services as $svc) {
-        if ($svc['status'] === 'Renewed') {
+    foreach ($subscriptions as $sub) {
+        $status = (string)($sub['renewal_status'] ?? 'Upcoming');
+        if (in_array($status, ['Renewed', 'Cancelled', 'Not Renewing'], true)) {
             continue;
         }
-        $expiry = DateTime::createFromFormat('Y-m-d', $svc['expiry_date']);
-        if (!$expiry) {
+        $expiryStr = (string)($sub['expiry_date'] ?? '');
+        if (!isValidDateString($expiryStr)) {
             continue;
         }
-        $daysRemaining = (int)$today->diff($expiry)->format('%r%a');
-        $newStatus = $daysRemaining < 0 ? 'Overdue' : ($daysRemaining <= 30 ? 'Expiring Soon' : 'Active');
+        $expiry = DateTime::createFromFormat('Y-m-d', $expiryStr);
+        $daysLeft = (int)$today->diff($expiry)->format('%r%a');
 
-        if ($newStatus !== $svc['status']) {
-            $updateStatusStmt->execute([':status' => $newStatus, ':id' => (int)$svc['id']]);
-            $updatedCount++;
+        $windowLabel = null;
+        if ($daysLeft < 0 && ($daysLeft === -1 || $daysLeft % 3 === 0)) {
+            $windowLabel = 'Overdue (' . abs($daysLeft) . 'd)';
+        } elseif (in_array($daysLeft, $windows, true)) {
+            $windowLabel = $daysLeft === 0 ? 'Due Today' : ($daysLeft . ' Days');
         }
-
-        if (!(int)$svc['auto_renew']) {
-            continue;
-        }
-
-        $triggerLabel = null;
-        if ($daysRemaining < 0 && ($daysRemaining === -1 || $daysRemaining % 7 === 0)) {
-            $triggerLabel = 'Overdue';
-        } elseif (in_array($daysRemaining, $windows, true)) {
-            $triggerLabel = $daysRemaining === 1 ? '1 Day' : $daysRemaining . ' Days';
-        }
-
-        if ($triggerLabel === null) {
+        if ($windowLabel === null) {
             continue;
         }
 
-        $checkDupStmt->execute([':sid' => (int)$svc['id'], ':win' => $triggerLabel]);
-        if ((int)$checkDupStmt->fetchColumn() > 0) {
+        $clientId = (int)($sub['client_id'] ?? 0);
+        $client = $clientsById[$clientId] ?? null;
+        $clientName = (string)($client['organization_name'] ?? 'Client');
+        $serviceName = (string)($sub['service_name'] ?? 'Subscription');
+        $resource = (string)($sub['resource_identifier'] ?? '');
+        $amount = number_format((float)($sub['selling_price'] ?? 0) + (float)($sub['amc_fee'] ?? 0), 0, '.', ',');
+
+        $subject = "[{$windowLabel}] Renewal Alert: {$serviceName} ({$clientName})";
+        $message = "Renewal reminder for {$clientName} — {$serviceName} ({$resource}). Expiry: {$expiryStr}. Client amount: INR {$amount}. Vendor renewal must be confirmed separately after vendor payment.";
+
+        $dupCheck->execute([':evt' => 'renewal_' . $windowLabel, ':rec' => $internalRecipient, ':subj' => $subject]);
+        if ((int)$dupCheck->fetchColumn() > 0) {
+            $skippedDup++;
             continue;
         }
 
-        $chargeFormatted = number_format((float)$svc['charge_inr'], 0, '.', ',');
-        $subject = "[$triggerLabel] Renewal Alert — {$svc['service_name']}";
-        $message = sprintf(
-            'Hi %s, your codiCature service "%s" for %s (Rs. %s + GST) has renewal status: %s (expiry: %s).',
-            $svc['contact_person'],
-            $svc['service_name'],
-            $svc['company_name'],
-            $chargeFormatted,
-            $triggerLabel,
-            $svc['expiry_date']
-        );
-
-        $insertLogStmt->execute([
-            ':sid'       => (int)$svc['id'],
-            ':cid'       => (int)$svc['client_id'],
-            ':channel'   => 'System',
-            ':recipient' => $svc['email'],
-            ':subject'   => $subject,
-            ':message'   => $message,
-            ':win'       => $triggerLabel,
-            ':status'    => 'Logged',
+        $sent = sendConfiguredEmail($config['smtp'] ?? [], $internalRecipient, $subject, $message);
+        $insertLog->execute([
+            ':ch' => $sent ? 'email' : 'in_app',
+            ':rec' => $internalRecipient,
+            ':subj' => $subject,
+            ':msg' => $message,
+            ':evt' => 'renewal_' . $windowLabel,
+            ':st' => $sent ? 'Sent' : 'Logged',
+            ':err' => '',
         ]);
         $loggedCount++;
+        if ($sent) {
+            $emailedCount++;
+        }
     }
 
     $summary = [
         'ok' => true,
-        'statuses_updated' => $updatedCount,
+        'env' => $config['app_env'],
+        'subscriptions_scanned' => count($subscriptions),
         'notifications_logged' => $loggedCount,
-        'ran_at' => date('Y-m-d H:i:s'),
+        'emails_sent' => $emailedCount,
+        'duplicates_skipped' => $skippedDup,
+        'ran_at' => date('Y-m-d H:i:s T'),
     ];
 
     if ($isCli) {
@@ -129,7 +158,7 @@ try {
 } catch (Throwable $e) {
     error_log('codiCature cron_renewals error: ' . $e->getMessage());
     if ($isCli) {
-        fwrite(STDERR, "Renewal cron failed.\n");
+        fwrite(STDERR, "Renewal cron failed: " . $e->getMessage() . "\n");
         exit(1);
     }
     sendJson(['error' => 'Renewal scan failed.'], 500);

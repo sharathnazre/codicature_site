@@ -1,4 +1,4 @@
-import React, { useMemo, useState } from 'react';
+import React, { useEffect, useMemo, useState } from 'react';
 import {
   LayoutDashboard,
   FileCode2,
@@ -36,14 +36,20 @@ import {
   Lock,
   KeyRound,
   AlertTriangle,
+  CheckCircle2,
+  Loader2,
 } from 'lucide-react';
 import { EnterpriseStoreState, EnterpriseUser, ModuleKey } from '../../types/enterprise';
 import {
   canAccessModule,
+  changeMyPassword,
+  checkApiAuthStatus,
   getSessionUser,
+  getSyncInfo,
   loginAdmin,
   logoutAdmin,
-  saveUserAccount,
+  setupFirstAdmin,
+  subscribeStore,
 } from '../../services/platformStore';
 import { DashboardPanel } from './DashboardPanel';
 import {
@@ -165,14 +171,57 @@ export function EnterpriseAdmin({
   const [mobileMenuOpen, setMobileMenuOpen] = useState(false);
   const [globalQuery, setGlobalQuery] = useState('');
   const [showChangePw, setShowChangePw] = useState(false);
+  const [currentPw, setCurrentPw] = useState('');
   const [newPw, setNewPw] = useState('');
   const [pwMsg, setPwMsg] = useState('');
+  const [savingPw, setSavingPw] = useState(false);
 
-  // Login form state
+  // Live MySQL sync status (private admin header only)
+  const [syncInfo, setSyncInfo] = useState(() => getSyncInfo());
+
+  // Login & first-run setup state
+  const [authStatus, setAuthStatus] = useState<{
+    checked: boolean;
+    isLive: boolean;
+    needsSetup: boolean;
+    env?: string;
+  }>({ checked: false, isLive: false, needsSetup: false });
   const [loginUser, setLoginUser] = useState('');
   const [loginPass, setLoginPass] = useState('');
   const [loginErr, setLoginErr] = useState('');
   const [loggingIn, setLoggingIn] = useState(false);
+  const [setupDoneMsg, setSetupDoneMsg] = useState('');
+
+  // First-run Super Admin setup form
+  const [setupUsername, setSetupUsername] = useState('admin');
+  const [setupFullName, setSetupFullName] = useState('Super Administrator');
+  const [setupEmail, setSetupEmail] = useState('info@codicature.com');
+  const [setupPass, setSetupPass] = useState('');
+  const [setupConfirm, setSetupConfirm] = useState('');
+  const [setupErr, setSetupErr] = useState('');
+  const [settingUp, setSettingUp] = useState(false);
+
+  useEffect(() => {
+    const unsub = subscribeStore(() => {
+      setSyncInfo(getSyncInfo());
+    });
+    return unsub;
+  }, []);
+
+  useEffect(() => {
+    if (user) return;
+    let active = true;
+    checkApiAuthStatus()
+      .then((res) => {
+        if (active) setAuthStatus({ checked: true, isLive: res.isLive, needsSetup: res.needsSetup, env: res.env });
+      })
+      .catch(() => {
+        if (active) setAuthStatus({ checked: true, isLive: false, needsSetup: false });
+      });
+    return () => {
+      active = false;
+    };
+  }, [user]);
 
   const visibleGroups = useMemo(() => {
     return NAV_GROUPS.map((g) => ({
@@ -227,29 +276,156 @@ export function EnterpriseAdmin({
     }
   };
 
+  const handleSetup = async (e: React.FormEvent) => {
+    e.preventDefault();
+    setSetupErr('');
+    if (setupUsername.trim().length < 3) {
+      setSetupErr('Username must be at least 3 characters.');
+      return;
+    }
+    if (setupPass.length < 8) {
+      setSetupErr('Password must be at least 8 characters.');
+      return;
+    }
+    if (setupPass !== setupConfirm) {
+      setSetupErr('Passwords do not match.');
+      return;
+    }
+    setSettingUp(true);
+    try {
+      await setupFirstAdmin({
+        username: setupUsername.trim(),
+        full_name: setupFullName.trim() || 'Super Administrator',
+        email: setupEmail.trim(),
+        password: setupPass,
+      });
+      setLoginUser(setupUsername.trim().toLowerCase());
+      setSetupPass('');
+      setSetupConfirm('');
+      setSetupDoneMsg('Super Administrator account created. Sign in with your new credentials.');
+      setAuthStatus((prev) => ({ ...prev, checked: true, needsSetup: false }));
+    } catch (err) {
+      setSetupErr(err instanceof Error ? err.message : 'Unable to complete initial setup.');
+    } finally {
+      setSettingUp(false);
+    }
+  };
+
   const handlePasswordChange = async () => {
     if (!user || newPw.length < 8) {
       setPwMsg('New password must be at least 8 characters.');
       return;
     }
-    await saveUserAccount({
-      id: user.id,
-      username: user.username,
-      full_name: user.full_name,
-      email: user.email,
-      role: user.role,
-      custom_modules: user.custom_modules,
-      is_active: user.is_active,
-      password: newPw,
-      two_factor_enabled: user.two_factor_enabled,
-    });
-    setUser(getSessionUser());
-    setNewPw('');
+    if (!user.must_change_password && authStatus.isLive && !currentPw) {
+      setPwMsg('Please enter your current password.');
+      return;
+    }
+    setSavingPw(true);
     setPwMsg('');
-    setShowChangePw(false);
+    try {
+      await changeMyPassword(newPw, currentPw);
+      setUser(getSessionUser());
+      setCurrentPw('');
+      setNewPw('');
+      setShowChangePw(false);
+    } catch (err) {
+      setPwMsg(err instanceof Error ? err.message : 'Unable to update password.');
+    } finally {
+      setSavingPw(false);
+    }
   };
 
   if (!user) {
+    if (authStatus.isLive && authStatus.needsSetup) {
+      return (
+        <div className="min-h-screen bg-[#F5F5F7] flex items-center justify-center p-4">
+          <div className="w-full max-w-md rounded-3xl bg-white border border-[#1D1D1F]/10 shadow-xl p-8 space-y-6">
+            <div className="text-center space-y-2">
+              <div className="inline-flex h-12 w-12 items-center justify-center rounded-2xl bg-[#123B5D] text-white mb-1">
+                <ShieldCheck className="w-5 h-5" />
+              </div>
+              <h1 className="text-2xl font-extrabold tracking-tight text-[#1D1D1F]">
+                Initial Admin Setup
+              </h1>
+              <p className="text-sm text-[#6E6E73]">
+                Create the first Super Administrator account in MySQL. This wizard locks permanently once completed.
+              </p>
+            </div>
+
+            <form onSubmit={handleSetup} className="space-y-4">
+              <div>
+                <label className={labelCls}>Username</label>
+                <input
+                  className={inputCls}
+                  autoComplete="username"
+                  value={setupUsername}
+                  onChange={(e) => setSetupUsername(e.target.value)}
+                  required
+                />
+              </div>
+              <div>
+                <label className={labelCls}>Full Name</label>
+                <input
+                  className={inputCls}
+                  value={setupFullName}
+                  onChange={(e) => setSetupFullName(e.target.value)}
+                  required
+                />
+              </div>
+              <div>
+                <label className={labelCls}>Administrator Email</label>
+                <input
+                  type="email"
+                  className={inputCls}
+                  value={setupEmail}
+                  onChange={(e) => setSetupEmail(e.target.value)}
+                  required
+                />
+              </div>
+              <div>
+                <label className={labelCls}>Strong Password (min 8 chars)</label>
+                <input
+                  type="password"
+                  className={inputCls}
+                  autoComplete="new-password"
+                  value={setupPass}
+                  onChange={(e) => setSetupPass(e.target.value)}
+                  required
+                />
+              </div>
+              <div>
+                <label className={labelCls}>Confirm Password</label>
+                <input
+                  type="password"
+                  className={inputCls}
+                  autoComplete="new-password"
+                  value={setupConfirm}
+                  onChange={(e) => setSetupConfirm(e.target.value)}
+                  required
+                />
+              </div>
+              {setupErr && (
+                <div className="rounded-xl bg-[#FEF2F2] border border-[#DC2626]/20 px-3.5 py-2.5 text-xs text-[#991B1B]">
+                  {setupErr}
+                </div>
+              )}
+              <button type="submit" disabled={settingUp} className={`${btnPrimaryCls} w-full py-3`}>
+                {settingUp ? 'Creating Super Admin...' : 'Create Super Administrator'}
+              </button>
+            </form>
+
+            <button
+              type="button"
+              onClick={() => onNavigate('/')}
+              className="w-full text-center text-xs font-medium text-[#6E6E73] hover:text-[#123B5D] cursor-pointer"
+            >
+              ← Return to public website
+            </button>
+          </div>
+        </div>
+      );
+    }
+
     return (
       <div className="min-h-screen bg-[#F5F5F7] flex items-center justify-center p-4">
         <div className="w-full max-w-md rounded-3xl bg-white border border-[#1D1D1F]/10 shadow-xl p-8 space-y-6">
@@ -263,6 +439,13 @@ export function EnterpriseAdmin({
             </h1>
             <p className="text-sm text-[#6E6E73]">Private administration & business management portal</p>
           </div>
+
+          {setupDoneMsg && (
+            <div className="rounded-xl bg-[#ECFDF5] border border-[#10B981]/25 px-3.5 py-2.5 text-xs text-[#065F46] flex items-center gap-2">
+              <CheckCircle2 className="w-4 h-4 shrink-0" />
+              <span>{setupDoneMsg}</span>
+            </div>
+          )}
 
           <form onSubmit={handleLogin} className="space-y-4">
             <div>
@@ -296,13 +479,15 @@ export function EnterpriseAdmin({
             </button>
           </form>
 
-          <div className="rounded-2xl bg-[#F5F5F7] border border-[#1D1D1F]/8 p-3.5 text-xs text-[#6E6E73] space-y-1">
-            <p className="font-semibold text-[#1D1D1F]">Local Preview Initial Setup</p>
-            <p>
-              Use username <code className="font-mono text-[#123B5D]">admin</code> and initial setup password{' '}
-              <code className="font-mono text-[#123B5D]">admin@123</code> for preview only. Change this password immediately before production deployment.
-            </p>
-          </div>
+          {authStatus.checked && !authStatus.isLive && (
+            <div className="rounded-2xl bg-[#F5F5F7] border border-[#1D1D1F]/8 p-3.5 text-xs text-[#6E6E73] space-y-1">
+              <p className="font-semibold text-[#1D1D1F]">Local Preview Initial Setup</p>
+              <p>
+                Use username <code className="font-mono text-[#123B5D]">admin</code> and initial setup password{' '}
+                <code className="font-mono text-[#123B5D]">admin@123</code> for preview only. Production deployments use MySQL authentication with zero default credentials.
+              </p>
+            </div>
+          )}
 
           <button
             type="button"
@@ -549,6 +734,37 @@ export function EnterpriseAdmin({
           </div>
 
           <div className="flex items-center gap-3 shrink-0">
+            <div
+              title={syncInfo.error || (syncInfo.isLive ? `MySQL v${syncInfo.version}` : 'Local preview mode')}
+              className={`hidden md:inline-flex items-center gap-1.5 rounded-full px-2.5 py-1 text-[11px] font-semibold border ${
+                syncInfo.state === 'error'
+                  ? 'bg-[#FEF2F2] border-[#DC2626]/20 text-[#991B1B]'
+                  : syncInfo.state === 'syncing'
+                    ? 'bg-[#EFF6FF] border-[#2563EB]/20 text-[#1D4ED8]'
+                    : syncInfo.isLive
+                      ? 'bg-[#ECFDF5] border-[#10B981]/25 text-[#065F46]'
+                      : 'bg-[#F5F5F7] border-[#1D1D1F]/10 text-[#6E6E73]'
+              }`}
+            >
+              {syncInfo.state === 'syncing' ? (
+                <Loader2 className="w-3 h-3 animate-spin" />
+              ) : syncInfo.state === 'error' ? (
+                <AlertTriangle className="w-3 h-3" />
+              ) : syncInfo.isLive ? (
+                <CheckCircle2 className="w-3 h-3" />
+              ) : (
+                <Database className="w-3 h-3" />
+              )}
+              <span>
+                {syncInfo.state === 'syncing'
+                  ? 'Syncing…'
+                  : syncInfo.state === 'error'
+                    ? 'Sync error'
+                    : syncInfo.isLive
+                      ? 'MySQL Saved'
+                      : 'Preview Mode'}
+              </span>
+            </div>
             <button
               type="button"
               onClick={() => setShowChangePw(true)}
@@ -597,13 +813,32 @@ export function EnterpriseAdmin({
         footer={
           <>
             <button type="button" onClick={() => setShowChangePw(false)} className={btnSecondaryCls}>Later</button>
-            <button type="button" onClick={handlePasswordChange} className={btnPrimaryCls}>Update Password</button>
+            <button type="button" disabled={savingPw} onClick={handlePasswordChange} className={btnPrimaryCls}>
+              {savingPw ? 'Updating...' : 'Update Password'}
+            </button>
           </>
         }
       >
         <div className="space-y-3">
           <p className="text-xs text-[#6E6E73]">Choose a strong unique password with at least 8 characters.</p>
-          <input type="password" className={inputCls} placeholder="New password" value={newPw} onChange={(e) => setNewPw(e.target.value)} />
+          {!user.must_change_password && authStatus.isLive && (
+            <input
+              type="password"
+              className={inputCls}
+              placeholder="Current password"
+              autoComplete="current-password"
+              value={currentPw}
+              onChange={(e) => setCurrentPw(e.target.value)}
+            />
+          )}
+          <input
+            type="password"
+            className={inputCls}
+            placeholder="New password"
+            autoComplete="new-password"
+            value={newPw}
+            onChange={(e) => setNewPw(e.target.value)}
+          />
           {pwMsg && <p className="text-xs text-[#B91C1C]">{pwMsg}</p>}
         </div>
       </ModalShell>
