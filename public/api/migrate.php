@@ -5,71 +5,76 @@ declare(strict_types=1);
  * codiCature Versioned SQL Migration Runner (/api/migrate.php)
  *
  * Run via Hostinger SSH / CLI:
- *   /usr/bin/php /home/uXXXXXXXXX/domains/codicature.com/public_html/api/migrate.php
+ *   /usr/bin/php /home/u732498060/domains/codicature.com/public_html/api/migrate.php
+ *   Optional flags:
+ *     --status             Check applied, failed & pending migrations without applying
+ *     --allow-destructive  Explicitly permit destructive SQL (DROP/TRUNCATE/DELETE/DROP COLUMN)
+ *     --skip-backup        Skip pre-migration backup (not recommended in production)
  *
- * Or via authenticated Super Admin HTTP POST (requires Bearer token).
+ * Or via authenticated Super Admin HTTP request:
+ *   GET  /api/migrate.php?action=status
+ *   POST /api/migrate.php  { "allow_destructive": false }
  */
 
 require_once __DIR__ . '/env.php';
 require_once __DIR__ . '/db.php';
+require_once __DIR__ . '/migration_runner.php';
 
+$config = require __DIR__ . '/config.php';
+$migrationsDir = dirname(__DIR__) . '/migrations';
 $isCli = PHP_SAPI === 'cli';
-if (!$isCli) {
+
+if ($isCli) {
+    $args = $argv ?? [];
+    $statusOnly = in_array('--status', $args, true);
+    $allowDestructive = in_array('--allow-destructive', $args, true);
+    $createBackup = !in_array('--skip-backup', $args, true);
+    $actorName = 'cli_deploy';
+} else {
     require_once __DIR__ . '/cors.php';
     require_once __DIR__ . '/auth_helper.php';
     $actor = requireAuth();
     requireRoles($actor, ['super_admin']);
+    $actorName = (string)($actor['username'] ?? 'super_admin');
+    $method = $_SERVER['REQUEST_METHOD'] ?? 'GET';
+    $action = $_GET['action'] ?? '';
+    $statusOnly = ($method === 'GET' && ($action === '' || $action === 'status'));
+    $body = $method === 'POST' ? getJsonBody() : [];
+    $allowDestructive = !empty($body['allow_destructive']);
+    $createBackup = !array_key_exists('create_backup', $body) || !empty($body['create_backup']);
+    if (!$statusOnly && $method !== 'POST') {
+        sendJson(['error' => 'Method not allowed.'], 405);
+    }
 }
 
-$pdo = getDb();
-$migrationsDir = dirname(__DIR__) . '/migrations';
-if (!is_dir($migrationsDir)) {
-    $msg = 'Migrations directory not found: ' . $migrationsDir;
+try {
+    $pdo = getDb();
+} catch (Throwable $e) {
+    $classified = classifyDatabaseError($e);
     if ($isCli) {
-        fwrite(STDERR, $msg . "\n");
+        fwrite(STDERR, "[FAIL] {$classified['message']}\n");
         exit(1);
     }
-    sendJson(['error' => $msg], 500);
+    sendJson(['error' => $classified['message']], 503);
 }
 
-$pdo->exec(
-    'CREATE TABLE IF NOT EXISTS schema_migrations (
-        filename VARCHAR(160) PRIMARY KEY,
-        applied_at TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP
-    ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci'
-);
-
-$applied = $pdo->query('SELECT filename FROM schema_migrations')->fetchAll(PDO::FETCH_COLUMN);
-$files = glob($migrationsDir . '/*.sql') ?: [];
-sort($files);
-
-$ran = [];
-foreach ($files as $file) {
-    $name = basename($file);
-    if (in_array($name, $applied, true)) {
-        continue;
+if ($statusOnly) {
+    $status = inspectMigrationStatus($pdo, $migrationsDir);
+    if ($isCli) {
+        echo json_encode($status, JSON_PRETTY_PRINT) . PHP_EOL;
+        exit(0);
     }
-    $sql = file_get_contents($file);
-    if ($sql === false || trim($sql) === '') {
-        continue;
-    }
-    try {
-        $executed = executeSqlStatements($pdo, $sql);
-        $pdo->prepare('INSERT IGNORE INTO schema_migrations (filename) VALUES (:fn)')->execute([':fn' => $name]);
-        $ran[] = ['file' => $name, 'statements' => $executed];
-    } catch (Throwable $e) {
-        error_log("Migration failed ({$name}): " . $e->getMessage());
-        if ($isCli) {
-            fwrite(STDERR, "Migration failed ({$name}): {$e->getMessage()}\n");
-            exit(1);
-        }
-        sendJson(['error' => "Migration failed ({$name}). Check server error log."], 500);
-    }
+    sendJson(['ok' => true, 'migrations' => $status]);
 }
 
-$result = ['ok' => true, 'applied_now' => $ran, 'already_applied' => count($applied)];
+$result = runPendingMigrations($pdo, $config, $migrationsDir, $actorName, $allowDestructive, $createBackup);
+
 if ($isCli) {
     echo json_encode($result, JSON_PRETTY_PRINT) . PHP_EOL;
-} else {
-    sendJson($result);
+    exit($result['ok'] ? 0 : 1);
 }
+
+if (!$result['ok']) {
+    sendJson($result, count($result['blocked_destructive']) > 0 ? 409 : 500);
+}
+sendJson($result);

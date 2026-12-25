@@ -4,42 +4,21 @@ declare(strict_types=1);
 /**
  * codiCature Database Connectivity & Hosting Check (/api/db_test.php)
  *
- * Reports real PHP/MySQL connectivity status WITHOUT EVER exposing
- * DB_HOST, DB_NAME, DB_USER, DB_PASS, DSN, file paths, or raw PDO error strings.
- *
- * - GET: safe status summary (for pre-login setup wizard and admin DB test button)
- * - Authenticated Admin (Bearer token) receives table readiness breakdown.
+ * Reports real PHP/MySQL connectivity, privilege, schema & migration readiness
+ * WITHOUT EVER exposing DB_HOST, DB_NAME, DB_USER, DB_PASS, DSN, or raw PDO strings.
  */
 
 require_once __DIR__ . '/cors.php';
 require_once __DIR__ . '/env.php';
 require_once __DIR__ . '/db.php';
 require_once __DIR__ . '/auth_helper.php';
+require_once __DIR__ . '/bootstrap_helper.php';
+require_once __DIR__ . '/migration_runner.php';
 
 $config = require __DIR__ . '/config.php';
 
-function classifyDbError(Throwable $e): array
-{
-    $code = (int)$e->getCode();
-    $msg = strtolower($e->getMessage());
-
-    if (str_contains($msg, 'not configured')) {
-        return ['code' => 'env_missing', 'message' => 'Database environment variables (DB_NAME, DB_USER) are missing in server .env.'];
-    }
-    if ($code === 1045 || str_contains($msg, 'access denied')) {
-        return ['code' => 'auth_failed', 'message' => 'MySQL rejected the configured username or password. Verify .env credentials in Hostinger hPanel.'];
-    }
-    if ($code === 1049 || str_contains($msg, 'unknown database')) {
-        return ['code' => 'database_missing', 'message' => 'Configured MySQL database does not exist. Verify DB_NAME in server .env.'];
-    }
-    if ($code === 2002 || $code === 2003 || $code === 2005 || str_contains($msg, 'getaddrinfo') || str_contains($msg, 'connection refused') || str_contains($msg, 'timed out')) {
-        return ['code' => 'host_unreachable', 'message' => 'Unable to reach the MySQL host/port. Confirm Hostinger DB host/port and firewall access.'];
-    }
-    return ['code' => 'connection_error', 'message' => 'Unable to establish a MySQL connection. Check server error logs.'];
-}
-
 $uploadsDir = (string)($config['upload']['dir'] ?? (dirname(__DIR__) . '/uploads'));
-$envLoaded = envValue('DB_NAME') !== '' && envValue('DB_USER') !== '';
+$envLoaded = envValue('DB_HOST') !== '' && envValue('DB_NAME') !== '' && envValue('DB_USER') !== '';
 
 $checks = [
     'php_version_ok'     => version_compare(PHP_VERSION, '8.1.0', '>='),
@@ -56,32 +35,25 @@ $checks = [
 ];
 
 $isAdmin = getAuthenticatedUser() !== null;
-$requiredTables = [
-    'users', 'roles', 'user_roles', 'user_sessions', 'audit_logs',
-    'theme_settings', 'company_settings', 'system_settings', 'system_install_state',
-    'pages', 'page_sections', 'navigation_menus', 'navigation_items', 'media_library',
-    'services', 'solutions', 'technologies', 'portfolio_projects', 'blog_posts', 'enquiries',
-    'clients', 'client_contacts', 'vendors', 'products', 'subscriptions',
-    'domain_hosting_records', 'email_workspace_accounts', 'cloud_service_accounts',
-    'amc_contracts', 'renewal_records', 'quotations', 'quotation_items',
-    'invoices', 'invoice_items', 'payments', 'payment_allocations', 'payment_installments',
-    'expenses', 'notification_rules', 'notification_templates', 'notification_logs',
-    'workspace_store', 'seo_redirects', 'schema_migrations',
-];
+$requiredTables = getRequiredTablesList();
 
 $dbResult = [
-    'connected'       => false,
-    'error_code'      => null,
-    'message'         => '',
-    'server_version'  => null,
-    'charset'         => null,
-    'session_tz'      => null,
-    'tables_count'    => 0,
-    'missing_tables'  => [],
-    'schema_ready'    => false,
-    'is_installed'    => false,
-    'users_count'     => 0,
-    'workspace_ready' => false,
+    'connected'                => false,
+    'error_code'               => null,
+    'message'                  => '',
+    'server_version'           => null,
+    'charset'                  => null,
+    'session_tz'               => null,
+    'tables_count'             => 0,
+    'missing_tables'           => [],
+    'missing_tables_count'     => 0,
+    'schema_ready'             => false,
+    'schema_version'           => null,
+    'pending_migrations_count' => 0,
+    'privileges_ok'            => null,
+    'is_installed'             => false,
+    'users_count'              => 0,
+    'workspace_ready'          => false,
 ];
 
 try {
@@ -110,10 +82,15 @@ try {
         }
     }
     $dbResult['schema_ready'] = count($missing) === 0;
-    if ($isAdmin || !$dbResult['schema_ready']) {
-        $dbResult['missing_tables'] = $isAdmin ? $missing : [];
-        $dbResult['missing_tables_count'] = count($missing);
-    }
+    $dbResult['missing_tables_count'] = count($missing);
+    $dbResult['missing_tables'] = $isAdmin ? $missing : [];
+
+    $mig = inspectMigrationStatus($pdo, dirname(__DIR__) . '/migrations');
+    $dbResult['schema_version'] = $mig['schema_version'];
+    $dbResult['pending_migrations_count'] = $mig['pending_count'];
+
+    $privs = dbCheckPrivileges($pdo);
+    $dbResult['privileges_ok'] = $privs['checked'] ? $privs['has_all_required'] : null;
 
     if (in_array('users', $tableSet, true)) {
         $dbResult['users_count'] = (int)$pdo->query('SELECT COUNT(*) FROM users')->fetchColumn();
@@ -128,7 +105,7 @@ try {
         $dbResult['is_installed'] = $dbResult['users_count'] > 0;
     }
 } catch (Throwable $e) {
-    $classified = classifyDbError($e);
+    $classified = classifyDatabaseError($e);
     $dbResult['connected'] = false;
     $dbResult['error_code'] = $classified['code'];
     $dbResult['message'] = $classified['message'];
@@ -136,11 +113,11 @@ try {
 }
 
 sendJson([
-    'ok'                 => $dbResult['connected'],
-    'environment'        => $config['app_env'],
-    'timezone'           => $config['timezone'],
-    'default_currency'   => $config['default_currency'],
-    'requirements'       => $checks,
-    'database'           => $dbResult,
-    'checked_at'         => date('c'),
+    'ok'               => $dbResult['connected'],
+    'environment'      => $config['app_env'],
+    'timezone'         => $config['timezone'],
+    'default_currency' => $config['default_currency'],
+    'requirements'     => $checks,
+    'database'         => $dbResult,
+    'checked_at'       => date('c'),
 ]);

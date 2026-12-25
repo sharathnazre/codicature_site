@@ -59,14 +59,27 @@ try {
         ]);
     }
 
-    // One-time Super Admin creation (locks permanently once any user exists)
+    // One-time Super Admin creation (locks permanently once installed or any user exists)
     if ($method === 'POST' && $action === 'setup') {
-        $count = (int)$pdo->query('SELECT COUNT(*) FROM users')->fetchColumn();
-        if ($count > 0) {
+        $locked = false;
+        if (dbTableExists($pdo, 'system_install_state')) {
+            $lockRow = $pdo->query('SELECT is_installed FROM system_install_state WHERE id = 1')->fetch();
+            $locked = $lockRow && (int)$lockRow['is_installed'] === 1;
+        }
+        $count = dbTableExists($pdo, 'users') ? (int)$pdo->query('SELECT COUNT(*) FROM users')->fetchColumn() : 0;
+        if ($locked || $count > 0) {
             sendJson(['error' => 'Initial administrator account already exists. Please sign in.'], 409);
         }
 
         $body = getJsonBody();
+        $expectedToken = (string)($config['install_token'] ?? '');
+        if ($expectedToken !== '') {
+            $providedToken = (string)($_SERVER['HTTP_X_INSTALL_TOKEN'] ?? ($body['install_token'] ?? ''));
+            if (!hash_equals($expectedToken, $providedToken)) {
+                sendJson(['error' => 'Invalid or missing installation token.'], 403);
+            }
+        }
+
         $username = strtolower(preg_replace('/[^a-zA-Z0-9._-]/', '', cleanString($body['username'] ?? '', 80)));
         $fullName = cleanString($body['full_name'] ?? 'Super Administrator', 140);
         $email = cleanString($body['email'] ?? '', 190);
@@ -76,26 +89,51 @@ try {
             sendJson(['error' => 'Username (min 3 chars) and strong password (min 8 chars) are required.'], 400);
         }
 
-        $hash = password_hash($password, PASSWORD_DEFAULT);
-        $pdo->beginTransaction();
-        $stmt = $pdo->prepare(
-            'INSERT INTO users (username, email, password_hash, full_name, is_active, must_change_password)
-             VALUES (:username, :email, :hash, :full_name, 1, 0)'
-        );
-        $stmt->execute([
-            ':username'  => $username,
-            ':email'     => $email,
-            ':hash'      => $hash,
-            ':full_name' => $fullName,
-        ]);
-        $userId = (int)$pdo->lastInsertId();
+        if (!dbAcquireLock($pdo, 'codicature_install_lock', 20)) {
+            sendJson(['error' => 'Setup is currently running in another request. Please retry.'], 409);
+        }
 
-        $pdo->prepare('INSERT IGNORE INTO user_roles (user_id, role_id) VALUES (:uid, "super_admin")')
-            ->execute([':uid' => $userId]);
-        $pdo->commit();
+        try {
+            $hash = password_hash($password, PASSWORD_DEFAULT);
+            $pdo->beginTransaction();
+            $recheck = (int)$pdo->query('SELECT COUNT(*) FROM users FOR UPDATE')->fetchColumn();
+            if ($recheck > 0) {
+                $pdo->rollBack();
+                sendJson(['error' => 'Initial administrator account already exists. Please sign in.'], 409);
+            }
+            $stmt = $pdo->prepare(
+                'INSERT INTO users (username, email, password_hash, full_name, is_active, must_change_password)
+                 VALUES (:username, :email, :hash, :full_name, 1, 0)'
+            );
+            $stmt->execute([
+                ':username'  => $username,
+                ':email'     => $email,
+                ':hash'      => $hash,
+                ':full_name' => $fullName,
+            ]);
+            $userId = (int)$pdo->lastInsertId();
 
-        writeAuditLog($pdo, ['id' => $userId, 'username' => $username], 'Initial Setup', 'Auth', $username, ['role' => 'super_admin']);
-        sendJson(['message' => 'Super Administrator account created. Please sign in.'], 201);
+            $pdo->prepare('INSERT IGNORE INTO user_roles (user_id, role_id) VALUES (:uid, "super_admin")')
+                ->execute([':uid' => $userId]);
+            if (dbTableExists($pdo, 'system_install_state')) {
+                $pdo->prepare(
+                    'INSERT INTO system_install_state (id, is_installed, schema_version, installed_at, installed_by, php_version, default_currency, timezone)
+                     VALUES (1, 1, "2.2.0", NOW(), :by, :php, :curr, :tz)
+                     ON DUPLICATE KEY UPDATE is_installed = 1, installed_at = NOW(), installed_by = VALUES(installed_by)'
+                )->execute([
+                    ':by'   => $username,
+                    ':php'  => PHP_VERSION,
+                    ':curr' => $config['default_currency'],
+                    ':tz'   => $config['timezone'],
+                ]);
+            }
+            $pdo->commit();
+
+            writeAuditLog($pdo, ['id' => $userId, 'username' => $username], 'Initial Setup', 'Auth', $username, ['role' => 'super_admin']);
+            sendJson(['message' => 'Super Administrator account created. Please sign in.'], 201);
+        } finally {
+            dbReleaseLock($pdo, 'codicature_install_lock');
+        }
     }
 
     // Login -> verifies password_hash + lockout -> stores SHA-256 token hash in user_sessions

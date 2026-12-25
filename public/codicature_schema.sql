@@ -745,14 +745,23 @@ CREATE TABLE IF NOT EXISTS seo_redirects (
 
 CREATE TABLE IF NOT EXISTS schema_migrations (
   filename VARCHAR(160) PRIMARY KEY,
-  applied_at TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP
+  version VARCHAR(32) NOT NULL DEFAULT '',
+  migration_name VARCHAR(180) NOT NULL DEFAULT '',
+  checksum CHAR(64) NOT NULL DEFAULT '',
+  status ENUM('running', 'applied', 'failed') NOT NULL DEFAULT 'applied',
+  error_message TEXT DEFAULT NULL,
+  applied_by VARCHAR(120) NOT NULL DEFAULT 'system',
+  execution_ms INT UNSIGNED NOT NULL DEFAULT 0,
+  applied_at TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP,
+  updated_at TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP ON UPDATE CURRENT_TIMESTAMP
 ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci;
 
-INSERT INTO schema_migrations (filename) VALUES
-('001_initial_enterprise_schema.sql'),
-('002_workspace_store_and_seo_redirects.sql'),
-('003_service_details_installments_and_system_settings.sql')
-ON DUPLICATE KEY UPDATE filename = VALUES(filename);
+INSERT INTO schema_migrations (filename, version, migration_name, status, applied_by) VALUES
+('001_initial_enterprise_schema.sql', '001', 'initial enterprise schema', 'applied', 'schema'),
+('002_workspace_store_and_seo_redirects.sql', '002', 'workspace store and seo redirects', 'applied', 'schema'),
+('003_service_details_installments_and_system_settings.sql', '003', 'service details installments and system settings', 'applied', 'schema'),
+('004_enterprise_deploy_migrations_and_seeds.sql', '004', 'enterprise deploy migrations and seeds', 'applied', 'schema')
+ON DUPLICATE KEY UPDATE status = 'applied';
 
 -- -----------------------------------------------------------------------------
 -- 7. DOMAINS/HOSTING, EMAIL/WORKSPACE, CLOUD, INSTALLMENTS & INSTALL LOCK
@@ -849,7 +858,7 @@ CREATE TABLE IF NOT EXISTS system_settings (
 CREATE TABLE IF NOT EXISTS system_install_state (
   id TINYINT UNSIGNED PRIMARY KEY,
   is_installed TINYINT(1) NOT NULL DEFAULT 0,
-  schema_version VARCHAR(40) NOT NULL DEFAULT '2.1.0',
+  schema_version VARCHAR(40) NOT NULL DEFAULT '2.2.0',
   installed_at DATETIME DEFAULT NULL,
   installed_by VARCHAR(120) DEFAULT '',
   php_version VARCHAR(40) DEFAULT '',
@@ -858,18 +867,103 @@ CREATE TABLE IF NOT EXISTS system_install_state (
   timezone VARCHAR(64) NOT NULL DEFAULT 'Asia/Kolkata'
 ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci;
 
+CREATE TABLE IF NOT EXISTS notifications (
+  id BIGINT UNSIGNED AUTO_INCREMENT PRIMARY KEY,
+  user_id INT UNSIGNED DEFAULT NULL,
+  role_target VARCHAR(48) DEFAULT 'all',
+  title VARCHAR(180) NOT NULL,
+  message TEXT NOT NULL,
+  category VARCHAR(48) NOT NULL DEFAULT 'system',
+  severity ENUM('info', 'warning', 'critical', 'success') NOT NULL DEFAULT 'info',
+  link_path VARCHAR(255) DEFAULT '',
+  is_read TINYINT(1) NOT NULL DEFAULT 0,
+  created_at TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP,
+  INDEX idx_notif_user_read (user_id, is_read),
+  INDEX idx_notif_created (created_at),
+  CONSTRAINT fk_notif_user FOREIGN KEY (user_id) REFERENCES users(id) ON DELETE CASCADE
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci;
+
+CREATE TABLE IF NOT EXISTS documents (
+  id BIGINT UNSIGNED AUTO_INCREMENT PRIMARY KEY,
+  document_uid VARCHAR(64) NOT NULL UNIQUE,
+  module_key VARCHAR(48) NOT NULL DEFAULT 'general',
+  entity_id VARCHAR(64) DEFAULT '',
+  client_id INT UNSIGNED DEFAULT NULL,
+  title VARCHAR(180) NOT NULL,
+  category VARCHAR(60) NOT NULL DEFAULT 'General',
+  mime_type VARCHAR(100) NOT NULL DEFAULT 'application/octet-stream',
+  size_bytes BIGINT UNSIGNED NOT NULL DEFAULT 0,
+  private_storage_path VARCHAR(255) NOT NULL,
+  uploaded_by VARCHAR(120) NOT NULL DEFAULT 'system',
+  created_at TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP,
+  INDEX idx_docs_module_entity (module_key, entity_id),
+  INDEX idx_docs_client (client_id),
+  CONSTRAINT fk_docs_client FOREIGN KEY (client_id) REFERENCES clients(id) ON DELETE SET NULL
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci;
+
+CREATE TABLE IF NOT EXISTS email_templates (
+  id INT UNSIGNED AUTO_INCREMENT PRIMARY KEY,
+  template_key VARCHAR(80) NOT NULL UNIQUE,
+  name VARCHAR(160) NOT NULL,
+  subject VARCHAR(220) NOT NULL,
+  body_text TEXT NOT NULL,
+  body_html TEXT DEFAULT NULL,
+  category VARCHAR(60) NOT NULL DEFAULT 'general',
+  is_active TINYINT(1) NOT NULL DEFAULT 1,
+  updated_at TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP ON UPDATE CURRENT_TIMESTAMP
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci;
+
+CREATE TABLE IF NOT EXISTS proforma_invoices (
+  id INT UNSIGNED AUTO_INCREMENT PRIMARY KEY,
+  proforma_number VARCHAR(50) NOT NULL UNIQUE,
+  client_id INT UNSIGNED DEFAULT NULL,
+  quotation_id INT UNSIGNED DEFAULT NULL,
+  converted_invoice_id INT UNSIGNED DEFAULT NULL,
+  client_name VARCHAR(200) NOT NULL,
+  client_gstin VARCHAR(20) DEFAULT '',
+  client_state_code CHAR(2) NOT NULL DEFAULT '33',
+  client_state_name VARCHAR(80) NOT NULL DEFAULT 'Tamil Nadu',
+  issue_date DATE NOT NULL,
+  valid_until DATE NOT NULL,
+  is_gst TINYINT(1) NOT NULL DEFAULT 1,
+  subtotal DECIMAL(14, 2) NOT NULL DEFAULT 0.00,
+  tax_total DECIMAL(14, 2) NOT NULL DEFAULT 0.00,
+  grand_total DECIMAL(14, 2) NOT NULL DEFAULT 0.00,
+  status ENUM('Draft', 'Sent', 'Accepted', 'Converted', 'Cancelled') NOT NULL DEFAULT 'Draft',
+  notes TEXT,
+  created_at TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP,
+  INDEX idx_pi_status (status),
+  INDEX idx_pi_client (client_id),
+  CONSTRAINT fk_pi_client FOREIGN KEY (client_id) REFERENCES clients(id) ON DELETE SET NULL,
+  CONSTRAINT fk_pi_quote FOREIGN KEY (quotation_id) REFERENCES quotations(id) ON DELETE SET NULL,
+  CONSTRAINT fk_pi_inv FOREIGN KEY (converted_invoice_id) REFERENCES invoices(id) ON DELETE SET NULL
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci;
+
 -- Default system settings (non-destructive: never overwrites administrator edits)
 INSERT IGNORE INTO system_settings (setting_key, setting_value, value_type, description) VALUES
 ('app_name', 'codiCature', 'string', 'Public brand name'),
 ('app_tagline', 'Inspire Now', 'string', 'Brand tagline'),
 ('timezone', 'Asia/Kolkata', 'string', 'Default operational timezone'),
 ('default_currency', 'INR', 'string', 'Default billing and reporting currency'),
+('gst_enabled', 'true', 'boolean', 'Enable Indian GST invoicing'),
 ('gst_default_rate', '18', 'number', 'Default Indian GST percentage'),
+('non_gst_enabled', 'true', 'boolean', 'Allow Non-GST bills of supply when applicable'),
+('cgst_sgst_split', 'true', 'boolean', 'Split intra-state GST equally into CGST and SGST'),
+('place_of_supply_state_code', '33', 'string', 'Default GST state code (Tamil Nadu = 33)'),
+('place_of_supply_state_name', 'Tamil Nadu', 'string', 'Default GST state name'),
 ('financial_year', '2026-27', 'string', 'Active Indian financial year'),
 ('invoice_prefix', 'CC', 'string', 'Sequential invoice number prefix'),
+('proforma_prefix', 'PI', 'string', 'Sequential proforma invoice prefix'),
+('quotation_prefix', 'QT', 'string', 'Sequential quotation prefix'),
+('receipt_prefix', 'RCP', 'string', 'Sequential payment receipt prefix'),
 ('renewal_reminder_days', '[60,30,15,7,3,1,0]', 'json', 'Days before expiry to generate renewal alerts'),
-('vendor_auto_renew', 'false', 'boolean', 'Client payment must never auto-renew vendor services');
+('vendor_auto_renew', 'false', 'boolean', 'Client payment must never auto-renew vendor services'),
+('schema_version', '2.2.0', 'string', 'Current installed database schema version');
 
-INSERT IGNORE INTO invoice_sequences (sequence_key, last_number) VALUES ('CC/2026-27', 0);
+INSERT IGNORE INTO invoice_sequences (sequence_key, last_number) VALUES
+('CC/2026-27', 0),
+('PI/2026-27', 0),
+('QT/2026-27', 0),
+('RCP/2026-27', 0);
 
 SET FOREIGN_KEY_CHECKS = 1;

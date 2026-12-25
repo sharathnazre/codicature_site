@@ -975,6 +975,14 @@ export function HostingerSetupPanel() {
                   <div><span className="text-[#6E6E73] block">Tables</span>{diag.database.tables_count} {diag.database.schema_ready ? '(Complete)' : ''}</div>
                   <div><span className="text-[#6E6E73] block">Charset</span>{diag.database.charset || '—'}</div>
                   <div><span className="text-[#6E6E73] block">Session TZ</span>{diag.database.session_tz || '—'}</div>
+                  {diag.database.privileges_ok !== undefined && diag.database.privileges_ok !== null && (
+                    <div className="col-span-2">
+                      <span className="text-[#6E6E73] block font-sans">DB Privileges</span>
+                      <span className={diag.database.privileges_ok ? 'text-[#065F46]' : 'text-[#92400E]'}>
+                        {diag.database.privileges_ok ? 'All required grants verified' : `Missing: ${(diag.database.missing_privileges || []).join(', ')}`}
+                      </span>
+                    </div>
+                  )}
                 </div>
                 <div className={`text-[11px] pt-2 border-t border-[#1D1D1F]/8 ${diag.database.connected ? 'text-[#065F46]' : 'text-[#991B1B]'}`}>
                   {diag.database.message}
@@ -985,6 +993,26 @@ export function HostingerSetupPanel() {
                     </span>
                   )}
                 </div>
+                {diag.migrations && (
+                  <div className="pt-2 border-t border-[#1D1D1F]/8 space-y-1 text-[11px] font-mono">
+                    <div className="flex items-center justify-between">
+                      <span className="text-[#6E6E73] font-sans">Schema Version</span>
+                      <span className="text-[#1D1D1F] font-semibold">{diag.migrations.schema_version}</span>
+                    </div>
+                    <div className="flex items-center justify-between">
+                      <span className="text-[#6E6E73] font-sans">Migrations (Applied / Pending / Failed)</span>
+                      <span className={diag.migrations.failed_count > 0 ? 'text-[#991B1B]' : diag.migrations.pending_count > 0 ? 'text-[#92400E]' : 'text-[#065F46]'}>
+                        {diag.migrations.applied_count} / {diag.migrations.pending_count} / {diag.migrations.failed_count}
+                      </span>
+                    </div>
+                    {diag.migrations.pending.length > 0 && (
+                      <div className="text-[#92400E]">Pending: {diag.migrations.pending.join(', ')}</div>
+                    )}
+                    {diag.migrations.failed.length > 0 && (
+                      <div className="text-[#991B1B]">Failed: {diag.migrations.failed.map((f) => f.filename).join(', ')}</div>
+                    )}
+                  </div>
+                )}
               </div>
 
               {/* Security & Integrations */}
@@ -999,6 +1027,9 @@ export function HostingerSetupPanel() {
                   <div><span className="text-[#6E6E73] block">Token TTL</span><strong className="font-mono text-[#1D1D1F]">{diag.security.token_ttl_hours}h</strong></div>
                   <div><span className="text-[#6E6E73] block">CORS Origins</span><strong className="font-mono text-[#1D1D1F]">{diag.security.cors_origins_count}</strong></div>
                   <div><span className="text-[#6E6E73] block">WhatsApp API</span><strong className={diag.security.whatsapp_enabled && diag.security.whatsapp_has_valid_creds ? 'text-[#065F46]' : 'text-[#6E6E73]'}>{diag.security.whatsapp_enabled && diag.security.whatsapp_has_valid_creds ? 'Active' : 'Disabled (no creds)'}</strong></div>
+                  {diag.security.installed_at && (
+                    <div className="col-span-2"><span className="text-[#6E6E73] block">Installed At</span><strong className="font-mono text-[#1D1D1F]">{new Date(diag.security.installed_at).toLocaleString('en-IN')}</strong></div>
+                  )}
                 </div>
               </div>
 

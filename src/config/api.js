@@ -41,6 +41,9 @@ export function getSavedApiBaseUrl() {
     // Ignore storage access errors
   }
   if (DEFAULT_API_BASE_URL) {
+    if (DEFAULT_API_BASE_URL === '/api' && isPreviewHost()) {
+      return '';
+    }
     return DEFAULT_API_BASE_URL;
   }
   // On any real hosted domain (staging.codicature.com, codicature.com, etc.), default to same-origin /api

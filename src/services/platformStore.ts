@@ -433,6 +433,9 @@ export interface DbTestResult {
     missing_tables: string[];
     missing_tables_count?: number;
     schema_ready: boolean;
+    schema_version?: string | null;
+    pending_migrations_count?: number;
+    privileges_ok?: boolean | null;
     is_installed: boolean;
     users_count: number;
     workspace_ready: boolean;
@@ -498,7 +501,17 @@ export interface AdminDiagnosticsResult {
     tables_count: number;
     missing_tables: string[];
     schema_ready: boolean;
+    privileges_ok?: boolean | null;
+    missing_privileges?: string[];
     message: string;
+  };
+  migrations?: {
+    schema_version: string;
+    applied_count: number;
+    failed_count: number;
+    pending_count: number;
+    pending: string[];
+    failed: { filename: string; error: string }[];
   };
   smtp: {
     enabled: boolean;
@@ -515,6 +528,7 @@ export interface AdminDiagnosticsResult {
     cron_secret_configured: boolean;
     token_ttl_hours: number;
     installer_locked: boolean;
+    installed_at?: string | null;
     whatsapp_enabled: boolean;
     whatsapp_has_valid_creds: boolean;
     cors_origins_count: number;

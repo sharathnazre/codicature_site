@@ -406,6 +406,31 @@ export function EnterpriseAdmin({
                   ? `Database verified · ${dbCheck?.database?.tables_count ?? 0} tables detected · ${authStatus.timezone || 'Asia/Kolkata'} · ${authStatus.defaultCurrency || 'INR'}`
                   : 'Configure DB_HOST, DB_PORT, DB_NAME, DB_USER, and DB_PASS in your server .env file outside public_html, then click Re-test.')}
               </p>
+              {dbCheck?.requirements && (
+                <div className="flex flex-wrap gap-1.5 pt-2 border-t border-current/15 text-[10px] font-semibold">
+                  {[
+                    [`PHP ${dbCheck.requirements.php_version}`, dbCheck.requirements.php_version_ok],
+                    ['PDO MySQL', dbCheck.requirements.ext_pdo_mysql],
+                    ['uploads writable', dbCheck.requirements.uploads_writable],
+                    ['.env loaded', dbCheck.requirements.env_configured],
+                    ['DB grants', dbCheck.database?.privileges_ok !== false],
+                  ].map(([lbl, ok]) => (
+                    <span
+                      key={String(lbl)}
+                      className={`rounded-full px-2 py-0.5 bg-white/75 border ${
+                        ok ? 'border-[#10B981]/30 text-[#065F46]' : 'border-[#DC2626]/25 text-[#991B1B]'
+                      }`}
+                    >
+                      {ok ? '✓' : '✕'} {lbl}
+                    </span>
+                  ))}
+                  {typeof dbCheck.database?.pending_migrations_count === 'number' && dbCheck.database.pending_migrations_count > 0 && (
+                    <span className="rounded-full px-2 py-0.5 bg-white/75 border border-[#D97706]/30 text-[#92400E]">
+                      {dbCheck.database.pending_migrations_count} migration(s) ready
+                    </span>
+                  )}
+                </div>
+              )}
             </div>
 
             {authStatus.dbConnected && (

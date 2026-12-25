@@ -39,9 +39,11 @@ Generated production artifacts inside `dist/`:
 - `index.html` & `assets/` (compiled React SPA — **zero** DB credentials or Node.js runtime inside!)
 - `.htaccess`, `api/.htaccess`, `uploads/.htaccess` (HTTPS, security headers, blocks `.env`/`.sql`/`.md`, disables PHP inside `/uploads/`, routes SPA + 301 redirects)
 - `codicature_schema.sql` (complete standalone MySQL installer for phpMyAdmin or `/api/install.php`)
-- `migrations/` (`002_workspace_store_and_seo_redirects.sql`, `003_service_details_installments_and_system_settings.sql`)
-- `api/` (`env.php`, `config.php`, `db.php`, `db_test.php`, `install.php`, `diagnostics.php`, `smtp_mailer.php`, `auth.php`, `platform.php`, `users.php`, `upload.php`, `redirects.php`, `redirect_handler.php`, `sitemap.php`, `cron_renewals.php`, `backup.php`, `migrate.php`)
+- `migrations/` (`002_workspace_store_and_seo_redirects.sql`, `003_service_details_installments_and_system_settings.sql`, `004_enterprise_deploy_migrations_and_seeds.sql`)
+- `api/` (`env.php`, `config.php`, `db.php`, `db_test.php`, `install.php`, `diagnostics.php`, `smtp_mailer.php`, `backup_helper.php`, `bootstrap_helper.php`, `migration_runner.php`, `auth.php`, `platform.php`, `users.php`, `upload.php`, `redirects.php`, `redirect_handler.php`, `sitemap.php`, `cron_renewals.php`, `backup.php`, `migrate.php`)
+- `deploy/` (outside `public_html` — `deploy.php`, `configure_env.php`, `verify_deployment.php`, `hostinger_deploy.sh`)
 - `robots.txt`
+- `.env.production` sets `VITE_API_BASE_URL=/api` (no secrets; zero Node.js server required on Hostinger!)
 
 > **Note:** Starter template packages in `package.json` (`@google/genai`, `express`, `dotenv`, `@types/express`) are never bundled into `dist/` and are not needed on Hostinger.
 
@@ -93,34 +95,39 @@ BACKUP_DIR=/home/u732498060/codicature_backups
 
 ---
 
-## Step 4 — Database Installation (Two Options)
+## Step 4 — Automatic Database Installation & Migration (No Manual SQL Import Required)
 
-### Option A — Automated Secure Initial Installer (Recommended)
-1. Upload the contents of `dist/` (including hidden `.htaccess` files!) to your target subdomain/domain `public_html/`.
+### Option A — Automated Hostinger SSH Deployment (Recommended)
+Upload `dist/` contents to `public_html/` and `deploy/` **outside** `public_html` (e.g. `~/domains/codicature.com/deploy/`):
+```bash
+# 1. One-time secure .env setup outside public_html (hidden password prompts, chmod 600, auto-generates INSTALL_TOKEN)
+/usr/bin/php ~/domains/codicature.com/deploy/configure_env.php --target=/home/u732498060/domains/codicature.com/.env
+
+# 2. Automatic pre-flight check, safety backup, schema creation, pending migrations, default seeding & verification
+bash ~/domains/codicature.com/deploy/hostinger_deploy.sh /home/u732498060/domains/codicature.com/public_html
+
+# 3. For subsequent upgrades (backs up DB outside public_html before applying pending migrations, refuses destructive SQL without explicit flag)
+/usr/bin/php ~/domains/codicature.com/deploy/deploy.php --public-dir=/home/u732498060/domains/codicature.com/public_html --migrate --verify
+```
+*(If SSH is unavailable, use Option B below — the browser-based Initial Installer performs the exact same locked, non-destructive setup!)*
+
+### Option B — Protected Browser Initial Installer Wizard
+1. Upload the contents of `dist/` (including hidden `.htaccess` files!) to your target domain `public_html/`.
 2. Visit **`/admin`** in your browser.
 3. The **codiCature Initial Installer** automatically:
-   - Tests live MySQL connectivity via `/api/db_test.php` (zero credentials exposed).
-   - Verifies PHP 8.1+ (8.2+ recommended), `pdo_mysql`, `mbstring`, `openssl`, `fileinfo`, and writable `uploads/`.
-   - Requires your `.env` `INSTALL_TOKEN` if configured.
-   - Creates missing tables safely from `codicature_schema.sql` (`CREATE TABLE IF NOT EXISTS` — never deletes or overwrites existing records).
-   - Runs pending migrations from `/migrations/`.
-   - Initializes default settings (`Asia/Kolkata`, `INR`, GST defaults, invoice sequence `CC/2026-27`).
-   - Creates your initial Super Administrator account (hashed password only via `password_hash()`).
-     - **Development setup option:** If you use a temporary setup password (for example `admin` / temporary password), check **"Require password change on first sign-in"** so the portal enforces a mandatory password update before allowing any edits.
-   - Seeds default website content and theme **only** if `workspace_store` is empty.
-   - Locks installation permanently inside `system_install_state`.
+   - Tests live MySQL connectivity, PHP extensions, storage permissions, and DB grants via `/api/db_test.php`.
+   - Verifies your `.env` `INSTALL_TOKEN` (also enforced on `/api/auth.php?action=setup`).
+   - Acquires a MySQL lock to prevent concurrent runs.
+   - Creates missing tables safely from `codicature_schema.sql` (`CREATE TABLE IF NOT EXISTS` only — never deletes or overwrites records).
+   - Runs pending migrations from `/migrations/` with full tracking (`version`, `migration_name`, `checksum`, `status`, `error_message`, `execution_ms`).
+   - Seeds 7 roles, module permissions, GST & non-GST settings, invoice sequences (`CC`, `PI`, `QT`, `RCP`), navigation menus, notification rules, and email templates (`INSERT IGNORE`).
+   - Creates your initial Super Administrator account (hashed password only) and seeds default website content **only** if empty.
+   - Locks installation permanently inside `system_install_state`. Sends **zero** emails to clients during install or migration.
 
-### Option B — Manual Import via Hostinger phpMyAdmin
-1. Open **hPanel → Databases → phpMyAdmin** for **`u732498060_codisite`**.
-2. Go to **Import**, upload **`public/codicature_schema.sql`**, and click **Go**.
-3. Confirm all tables use `InnoDB` and `utf8mb4_unicode_ci`.
-4. Visit `/admin` to complete the one-time Super Administrator account creation (existing tables are preserved untouched).
-5. For future upgrades, run via SSH:
-   ```bash
-   /usr/bin/php /home/u732498060/domains/codicature.com/public_html/api/migrate.php
-   ```
+### Option C — Manual Import Fallback (Only if Needed)
+You can still import `public/codicature_schema.sql` in **phpMyAdmin** if desired; automated installs remain idempotent and preserve existing tables.
 
-> **Security cleanup after install:** Remove `INSTALL_TOKEN` from `.env`, and optionally delete `public_html/codicature_schema.sql` (direct HTTP access to `.sql` is already blocked by `.htaccess`).
+> **Security cleanup after install:** Remove `INSTALL_TOKEN` from `.env`. Direct HTTP access to `/migrations`, `/deploy`, `.env`, `.sql`, and internal PHP helper files is blocked by `.htaccess`.
 
 ---
 

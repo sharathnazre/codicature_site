@@ -16,8 +16,8 @@ RewriteRule ^ https://%{HTTP_HOST}%{REQUEST_URI} [L,R=301]
   Require all denied
 </FilesMatch>
 
-# Block direct access to /migrations directory
-RewriteRule ^migrations(/|$) - [F,L]
+# Block direct access to /migrations and /deploy directories
+RewriteRule ^(migrations|deploy)(/|$) - [F,L]
 
 # Dynamic XML sitemap served by PHP from MySQL
 RewriteRule ^sitemap\.xml$ /api/sitemap.php [L]

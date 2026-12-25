@@ -9,7 +9,7 @@ declare(strict_types=1);
  * passwords, tokens, DSNs, or raw private filesystem paths.
  *
  * Routes:
- *   GET                        -> Full masked configuration & health diagnostics
+ *   GET                        -> Full masked configuration, migration & health diagnostics
  *   POST ?action=test_smtp     -> Execute real SMTP SSL/STARTTLS auth + test email
  */
 
@@ -18,6 +18,9 @@ require_once __DIR__ . '/env.php';
 require_once __DIR__ . '/db.php';
 require_once __DIR__ . '/auth_helper.php';
 require_once __DIR__ . '/smtp_mailer.php';
+require_once __DIR__ . '/backup_helper.php';
+require_once __DIR__ . '/bootstrap_helper.php';
+require_once __DIR__ . '/migration_runner.php';
 
 $method = $_SERVER['REQUEST_METHOD'] ?? 'GET';
 $action = $_GET['action'] ?? '';
@@ -68,7 +71,7 @@ if ($method !== 'GET') {
 $envMeta = envLoaderMeta();
 $envKeys = [
     'APP_ENV', 'APP_URL', 'APP_TIMEZONE', 'DEFAULT_CURRENCY',
-    'DB_HOST', 'DB_PORT', 'DB_NAME', 'DB_USER', 'DB_PASS',
+    'DB_ENGINE', 'DB_HOST', 'DB_PORT', 'DB_NAME', 'DB_USER', 'DB_PASS', 'DB_CHARSET',
     'SMTP_HOST', 'SMTP_PORT', 'SMTP_USER', 'SMTP_PASS',
     'INSTALL_TOKEN', 'CRON_SECRET', 'TOKEN_TTL_HOURS', 'BACKUP_DIR',
     'WA_ENABLED', 'WA_PHONE_NUMBER_ID', 'WA_TOKEN',
@@ -78,36 +81,34 @@ foreach ($envKeys as $k) {
     $envSources[$k] = envSource($k);
 }
 
-// 1. Live Database Diagnostic (masked host/db/user — never password!)
-$requiredTables = [
-    'users', 'roles', 'user_roles', 'user_sessions', 'audit_logs',
-    'theme_settings', 'company_settings', 'system_settings', 'system_install_state',
-    'pages', 'page_sections', 'navigation_menus', 'navigation_items', 'media_library',
-    'services', 'solutions', 'technologies', 'portfolio_projects', 'blog_posts', 'enquiries',
-    'clients', 'client_contacts', 'vendors', 'products', 'subscriptions',
-    'domain_hosting_records', 'email_workspace_accounts', 'cloud_service_accounts',
-    'amc_contracts', 'renewal_records', 'quotations', 'quotation_items',
-    'invoices', 'invoice_items', 'payments', 'payment_allocations', 'payment_installments',
-    'expenses', 'notification_rules', 'notification_templates', 'notification_logs',
-    'workspace_store', 'seo_redirects', 'schema_migrations',
-];
-
+$requiredTables = getRequiredTablesList();
 $dbDiag = [
-    'connected'      => false,
-    'host_masked'    => maskValue((string)$config['db']['host'], 3, 4),
-    'port'           => (int)$config['db']['port'],
-    'database_masked'=> maskValue((string)$config['db']['name'], 3, 3),
-    'user_masked'    => maskValue((string)$config['db']['user'], 3, 3),
-    'has_password'   => (string)$config['db']['pass'] !== '',
-    'server_version' => null,
-    'charset'        => null,
-    'session_tz'     => null,
-    'tables_count'   => 0,
-    'missing_tables' => [],
-    'schema_ready'   => false,
-    'message'        => '',
+    'connected'          => false,
+    'host_masked'        => maskValue((string)$config['db']['host'], 3, 4),
+    'port'               => (int)$config['db']['port'],
+    'database_masked'    => maskValue((string)$config['db']['name'], 3, 3),
+    'user_masked'        => maskValue((string)$config['db']['user'], 3, 3),
+    'has_password'       => (string)$config['db']['pass'] !== '',
+    'server_version'     => null,
+    'charset'            => null,
+    'session_tz'         => null,
+    'tables_count'       => 0,
+    'missing_tables'     => [],
+    'schema_ready'       => false,
+    'privileges_ok'      => null,
+    'missing_privileges' => [],
+    'message'            => '',
+];
+$migrationsDiag = [
+    'schema_version' => 'uninitialized',
+    'applied_count'  => 0,
+    'failed_count'   => 0,
+    'pending_count'  => 0,
+    'pending'        => [],
+    'failed'         => [],
 ];
 $installerLocked = false;
+$installedAt = null;
 $cronDiag = [
     'cron_secret_configured' => (string)$config['cron_secret'] !== '',
     'last_notification_at'   => null,
@@ -129,6 +130,10 @@ try {
         $dbDiag['session_tz'] = (string)$meta['tz'];
     }
 
+    $privs = dbCheckPrivileges($pdo);
+    $dbDiag['privileges_ok'] = $privs['checked'] ? $privs['has_all_required'] : null;
+    $dbDiag['missing_privileges'] = $privs['missing'];
+
     $tables = $pdo->query('SELECT table_name FROM information_schema.tables WHERE table_schema = DATABASE()')->fetchAll(PDO::FETCH_COLUMN);
     $tableSet = array_map('strtolower', array_map('strval', $tables));
     $dbDiag['tables_count'] = count($tableSet);
@@ -142,9 +147,22 @@ try {
     $dbDiag['missing_tables'] = $missing;
     $dbDiag['schema_ready'] = count($missing) === 0;
 
+    $mig = inspectMigrationStatus($pdo, dirname(__DIR__) . '/migrations');
+    $migrationsDiag = [
+        'schema_version' => $mig['schema_version'],
+        'applied_count'  => $mig['applied_count'],
+        'failed_count'   => $mig['failed_count'],
+        'pending_count'  => $mig['pending_count'],
+        'pending'        => $mig['pending'],
+        'failed'         => array_map(fn($r) => ['filename' => $r['filename'] ?? '', 'error' => $r['error_message'] ?? ''], $mig['failed']),
+    ];
+
     if (in_array('system_install_state', $tableSet, true)) {
-        $stRow = $pdo->query('SELECT is_installed FROM system_install_state WHERE id = 1')->fetch();
-        $installerLocked = $stRow && (int)$stRow['is_installed'] === 1;
+        $stRow = $pdo->query('SELECT is_installed, installed_at FROM system_install_state WHERE id = 1')->fetch();
+        if ($stRow) {
+            $installerLocked = (int)$stRow['is_installed'] === 1;
+            $installedAt = $stRow['installed_at'] ? (string)$stRow['installed_at'] : null;
+        }
     }
     if (!$installerLocked && in_array('users', $tableSet, true)) {
         $installerLocked = (int)$pdo->query('SELECT COUNT(*) FROM users')->fetchColumn() > 0;
@@ -165,41 +183,15 @@ try {
         }
     }
 } catch (Throwable $e) {
-    $code = (int)$e->getCode();
-    $msg = strtolower($e->getMessage());
-    if (str_contains($msg, 'not configured')) {
-        $dbDiag['message'] = 'Missing DB_HOST, DB_NAME, or DB_USER in server environment.';
-    } elseif ($code === 1045 || str_contains($msg, 'access denied')) {
-        $dbDiag['message'] = 'MySQL authentication failed. Verify DB credentials in server .env.';
-    } elseif ($code === 1049 || str_contains($msg, 'unknown database')) {
-        $dbDiag['message'] = 'Configured database was not found on MySQL server.';
-    } else {
-        $dbDiag['message'] = 'Unable to connect to MySQL server. Verify host, port, and firewall access.';
-    }
-    error_log('codiCature diagnostics DB error: code=' . $code);
+    $classified = classifyDatabaseError($e);
+    $dbDiag['message'] = $classified['message'];
+    error_log('codiCature diagnostics DB error [' . $classified['code'] . ']');
 }
 
-// 2. Backup Directory Diagnostic (confined strictly outside public_html)
-$publicRoot = rtrim((string)($config['public_root'] ?? dirname(__DIR__)), '/\\');
-$realPublic = realpath($publicRoot) ?: $publicRoot;
-$backupDir = rtrim((string)($config['backup_dir'] ?? ''), '/\\');
-$isAbsolute = $backupDir !== '' && (str_starts_with($backupDir, '/') || (bool)preg_match('/^[A-Za-z]:[\\\\\/]/', $backupDir));
-$realBackup = $isAbsolute ? (realpath($backupDir) ?: $backupDir) : '';
-$normPub = rtrim(str_replace('\\', '/', $realPublic), '/') . '/';
-$normBkp = $realBackup !== '' ? (rtrim(str_replace('\\', '/', $realBackup), '/') . '/') : '';
-$outsidePublic = $isAbsolute && !str_starts_with($normBkp, $normPub);
-$backupExists = $outsidePublic && is_dir($backupDir);
-if ($outsidePublic && !$backupExists) {
-    @mkdir($backupDir, 0700, true);
-    $backupExists = is_dir($backupDir);
-}
-$backupWritable = $backupExists && is_writable($backupDir);
-if ($backupWritable && !is_file($backupDir . '/.htaccess')) {
-    @file_put_contents($backupDir . '/.htaccess', "Options -Indexes\nRequire all denied\n");
-}
-$backupProtected = $backupExists && is_file($backupDir . '/.htaccess');
+// Backup Directory Diagnostic (shared confinement check)
+$backupCheck = inspectBackupDirectory($config);
 
-// 3. SMTP Diagnostic (masked host/user — never password!)
+// SMTP Diagnostic (masked host/user — never password!)
 $smtp = $config['smtp'];
 $smtpDiag = [
     'enabled'      => !empty($smtp['enabled']),
@@ -212,18 +204,19 @@ $smtpDiag = [
     'ready'        => !empty($smtp['enabled']) && (string)$smtp['host'] !== '' && (string)$smtp['user'] !== '' && (string)$smtp['pass'] !== '',
 ];
 
-// 4. Security & Integrations Diagnostic (never returns token values!)
+// Security & Integrations Diagnostic (never returns token values!)
 $securityDiag = [
     'install_token_configured' => (string)$config['install_token'] !== '',
     'cron_secret_configured'   => (string)$config['cron_secret'] !== '',
     'token_ttl_hours'          => (int)$config['token_ttl_hours'],
     'installer_locked'         => $installerLocked,
+    'installed_at'             => $installedAt,
     'whatsapp_enabled'         => !empty($config['whatsapp']['enabled']),
     'whatsapp_has_valid_creds' => !empty($config['whatsapp']['has_valid_creds']),
     'cors_origins_count'       => count($config['allowed_origins'] ?? []),
 ];
 
-// 5. PHP & Hosting Extensions
+// PHP & Hosting Extensions
 $uploadsDir = (string)($config['upload']['dir'] ?? (dirname(__DIR__) . '/uploads'));
 $phpDiag = [
     'version'          => PHP_VERSION,
@@ -251,16 +244,17 @@ sendJson([
         'sources'           => $envSources,
     ],
     'database'    => $dbDiag,
+    'migrations'  => $migrationsDiag,
     'smtp'        => $smtpDiag,
     'security'    => $securityDiag,
     'backups'     => [
-        'configured'     => $backupDir !== '',
-        'is_absolute'    => $isAbsolute,
-        'outside_public' => $outsidePublic,
-        'exists'         => $backupExists,
-        'writable'       => $backupWritable,
-        'protected'      => $backupProtected,
-        'label'          => $backupDir !== '' ? ('.../' . basename($backupDir)) : 'unset',
+        'configured'     => $backupCheck['configured'],
+        'is_absolute'    => $backupCheck['is_absolute'],
+        'outside_public' => $backupCheck['outside_public'],
+        'exists'         => $backupCheck['exists'],
+        'writable'       => $backupCheck['writable'],
+        'protected'      => $backupCheck['protected'],
+        'label'          => $backupCheck['label'],
     ],
     'php'         => $phpDiag,
     'cron'        => $cronDiag,
