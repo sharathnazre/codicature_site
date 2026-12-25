@@ -54,9 +54,9 @@ foreach ($files as $file) {
         continue;
     }
     try {
-        $pdo->exec($sql);
-        $pdo->prepare('INSERT INTO schema_migrations (filename) VALUES (:fn)')->execute([':fn' => $name]);
-        $ran[] = $name;
+        $executed = executeSqlStatements($pdo, $sql);
+        $pdo->prepare('INSERT IGNORE INTO schema_migrations (filename) VALUES (:fn)')->execute([':fn' => $name]);
+        $ran[] = ['file' => $name, 'statements' => $executed];
     } catch (Throwable $e) {
         error_log("Migration failed ({$name}): " . $e->getMessage());
         if ($isCli) {

@@ -6,19 +6,56 @@ require_once __DIR__ . '/auth_helper.php';
 
 $method = $_SERVER['REQUEST_METHOD'] ?? 'GET';
 $action = $_GET['action'] ?? '';
-$pdo = getDb();
 $config = require __DIR__ . '/config.php';
+
+try {
+    $pdo = getDb();
+} catch (Throwable $e) {
+    error_log('codiCature auth DB connection error: ' . $e->getMessage());
+    if ($method === 'GET' && $action === 'status') {
+        sendJson([
+            'ok'                     => false,
+            'db_connected'           => false,
+            'schema_ready'           => false,
+            'is_installed'           => false,
+            'needs_setup'            => true,
+            'requires_install_token' => (string)($config['install_token'] ?? '') !== '',
+            'env'                    => $config['app_env'],
+            'timezone'               => $config['timezone'],
+            'default_currency'       => $config['default_currency'],
+            'db_engine'              => 'MySQL',
+            'error'                  => 'MySQL connection unavailable. Check server .env configuration.',
+        ]);
+    }
+    sendJson(['error' => 'Database connection unavailable. Check server .env configuration.'], 503);
+}
 
 try {
     // Public health & first-run setup indicator (never leaks sensitive info)
     if ($method === 'GET' && $action === 'status') {
-        $count = (int)$pdo->query('SELECT COUNT(*) FROM users')->fetchColumn();
+        $hasUsersTable = dbTableExists($pdo, 'users');
+        $hasWorkspaceTable = dbTableExists($pdo, 'workspace_store');
+        $hasInstallTable = dbTableExists($pdo, 'system_install_state');
+        $count = $hasUsersTable ? (int)$pdo->query('SELECT COUNT(*) FROM users')->fetchColumn() : 0;
+        $isInstalled = $count > 0;
+        if ($hasInstallTable) {
+            $lockRow = $pdo->query('SELECT is_installed FROM system_install_state WHERE id = 1')->fetch();
+            if ($lockRow && (int)$lockRow['is_installed'] === 1) {
+                $isInstalled = true;
+            }
+        }
         sendJson([
-            'ok' => true,
-            'needs_setup' => $count === 0,
-            'env' => $config['app_env'],
-            'db_engine' => 'MySQL',
-            'service' => 'codiCature Enterprise PHP API',
+            'ok'                     => true,
+            'db_connected'           => true,
+            'schema_ready'           => $hasUsersTable && $hasWorkspaceTable && $hasInstallTable,
+            'is_installed'           => $isInstalled,
+            'needs_setup'            => $count === 0,
+            'requires_install_token' => (string)($config['install_token'] ?? '') !== '',
+            'env'                    => $config['app_env'],
+            'timezone'               => $config['timezone'],
+            'default_currency'       => $config['default_currency'],
+            'db_engine'              => 'MySQL',
+            'service'                => 'codiCature Enterprise PHP API',
         ]);
     }
 

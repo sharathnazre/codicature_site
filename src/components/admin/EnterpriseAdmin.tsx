@@ -41,15 +41,18 @@ import {
 } from 'lucide-react';
 import { EnterpriseStoreState, EnterpriseUser, ModuleKey } from '../../types/enterprise';
 import {
+  ApiAuthStatus,
   canAccessModule,
   changeMyPassword,
   checkApiAuthStatus,
+  DbTestResult,
   getSessionUser,
   getSyncInfo,
   loginAdmin,
   logoutAdmin,
-  setupFirstAdmin,
+  runInitialInstall,
   subscribeStore,
+  testDatabaseConnection,
 } from '../../services/platformStore';
 import { DashboardPanel } from './DashboardPanel';
 import {
@@ -179,25 +182,32 @@ export function EnterpriseAdmin({
   // Live MySQL sync status (private admin header only)
   const [syncInfo, setSyncInfo] = useState(() => getSyncInfo());
 
-  // Login & first-run setup state
-  const [authStatus, setAuthStatus] = useState<{
-    checked: boolean;
-    isLive: boolean;
-    needsSetup: boolean;
-    env?: string;
-  }>({ checked: false, isLive: false, needsSetup: false });
+  // Login & first-run installer state
+  const [authStatus, setAuthStatus] = useState<ApiAuthStatus & { checked: boolean }>({
+    checked: false,
+    isLive: false,
+    dbConnected: false,
+    schemaReady: false,
+    isInstalled: false,
+    needsSetup: false,
+    requiresInstallToken: false,
+  });
+  const [dbCheck, setDbCheck] = useState<DbTestResult | null>(null);
+  const [checkingDb, setCheckingDb] = useState(false);
   const [loginUser, setLoginUser] = useState('');
   const [loginPass, setLoginPass] = useState('');
   const [loginErr, setLoginErr] = useState('');
   const [loggingIn, setLoggingIn] = useState(false);
   const [setupDoneMsg, setSetupDoneMsg] = useState('');
 
-  // First-run Super Admin setup form
+  // First-run Installation Wizard form
   const [setupUsername, setSetupUsername] = useState('admin');
   const [setupFullName, setSetupFullName] = useState('Super Administrator');
   const [setupEmail, setSetupEmail] = useState('info@codicature.com');
   const [setupPass, setSetupPass] = useState('');
   const [setupConfirm, setSetupConfirm] = useState('');
+  const [installToken, setInstallToken] = useState('');
+  const [requirePwChange, setRequirePwChange] = useState(false);
   const [setupErr, setSetupErr] = useState('');
   const [settingUp, setSettingUp] = useState(false);
 
@@ -208,19 +218,26 @@ export function EnterpriseAdmin({
     return unsub;
   }, []);
 
+  const refreshAuthStatus = async () => {
+    const res = await checkApiAuthStatus();
+    setAuthStatus({ checked: true, ...res });
+    if (res.isLive && (!res.dbConnected || !res.schemaReady || res.needsSetup)) {
+      setCheckingDb(true);
+      try {
+        setDbCheck(await testDatabaseConnection());
+      } catch {
+        setDbCheck({ ok: false, error: 'Unable to run database connection test.' });
+      } finally {
+        setCheckingDb(false);
+      }
+    }
+  };
+
   useEffect(() => {
     if (user) return;
-    let active = true;
-    checkApiAuthStatus()
-      .then((res) => {
-        if (active) setAuthStatus({ checked: true, isLive: res.isLive, needsSetup: res.needsSetup, env: res.env });
-      })
-      .catch(() => {
-        if (active) setAuthStatus({ checked: true, isLive: false, needsSetup: false });
-      });
-    return () => {
-      active = false;
-    };
+    refreshAuthStatus().catch(() => {
+      setAuthStatus((prev) => ({ ...prev, checked: true, isLive: false }));
+    });
   }, [user]);
 
   const visibleGroups = useMemo(() => {
@@ -293,17 +310,20 @@ export function EnterpriseAdmin({
     }
     setSettingUp(true);
     try {
-      await setupFirstAdmin({
+      const result = await runInitialInstall({
         username: setupUsername.trim(),
         full_name: setupFullName.trim() || 'Super Administrator',
         email: setupEmail.trim(),
         password: setupPass,
+        require_password_change: requirePwChange,
+        install_token: installToken.trim(),
       });
       setLoginUser(setupUsername.trim().toLowerCase());
       setSetupPass('');
       setSetupConfirm('');
-      setSetupDoneMsg('Super Administrator account created. Sign in with your new credentials.');
-      setAuthStatus((prev) => ({ ...prev, checked: true, needsSetup: false }));
+      setInstallToken('');
+      setSetupDoneMsg(result.message + ' Sign in below with your administrator credentials.');
+      setAuthStatus((prev) => ({ ...prev, checked: true, schemaReady: true, isInstalled: true, needsSetup: false }));
     } catch (err) {
       setSetupErr(err instanceof Error ? err.message : 'Unable to complete initial setup.');
     } finally {
@@ -336,83 +356,145 @@ export function EnterpriseAdmin({
   };
 
   if (!user) {
-    if (authStatus.isLive && authStatus.needsSetup) {
+    if (authStatus.isLive && (!authStatus.dbConnected || !authStatus.schemaReady || authStatus.needsSetup)) {
       return (
         <div className="min-h-screen bg-[#F5F5F7] flex items-center justify-center p-4">
-          <div className="w-full max-w-md rounded-3xl bg-white border border-[#1D1D1F]/10 shadow-xl p-8 space-y-6">
+          <div className="w-full max-w-lg rounded-3xl bg-white border border-[#1D1D1F]/10 shadow-xl p-8 space-y-6">
             <div className="text-center space-y-2">
               <div className="inline-flex h-12 w-12 items-center justify-center rounded-2xl bg-[#123B5D] text-white mb-1">
                 <ShieldCheck className="w-5 h-5" />
               </div>
               <h1 className="text-2xl font-extrabold tracking-tight text-[#1D1D1F]">
-                Initial Admin Setup
+                codiCature Initial Installer
               </h1>
               <p className="text-sm text-[#6E6E73]">
-                Create the first Super Administrator account in MySQL. This wizard locks permanently once completed.
+                Validates MySQL connectivity, installs missing tables safely without overwriting records, initializes INR / Asia/Kolkata settings, and locks setup permanently.
               </p>
             </div>
 
-            <form onSubmit={handleSetup} className="space-y-4">
-              <div>
-                <label className={labelCls}>Username</label>
-                <input
-                  className={inputCls}
-                  autoComplete="username"
-                  value={setupUsername}
-                  onChange={(e) => setSetupUsername(e.target.value)}
-                  required
-                />
-              </div>
-              <div>
-                <label className={labelCls}>Full Name</label>
-                <input
-                  className={inputCls}
-                  value={setupFullName}
-                  onChange={(e) => setSetupFullName(e.target.value)}
-                  required
-                />
-              </div>
-              <div>
-                <label className={labelCls}>Administrator Email</label>
-                <input
-                  type="email"
-                  className={inputCls}
-                  value={setupEmail}
-                  onChange={(e) => setSetupEmail(e.target.value)}
-                  required
-                />
-              </div>
-              <div>
-                <label className={labelCls}>Strong Password (min 8 chars)</label>
-                <input
-                  type="password"
-                  className={inputCls}
-                  autoComplete="new-password"
-                  value={setupPass}
-                  onChange={(e) => setSetupPass(e.target.value)}
-                  required
-                />
-              </div>
-              <div>
-                <label className={labelCls}>Confirm Password</label>
-                <input
-                  type="password"
-                  className={inputCls}
-                  autoComplete="new-password"
-                  value={setupConfirm}
-                  onChange={(e) => setSetupConfirm(e.target.value)}
-                  required
-                />
-              </div>
-              {setupErr && (
-                <div className="rounded-xl bg-[#FEF2F2] border border-[#DC2626]/20 px-3.5 py-2.5 text-xs text-[#991B1B]">
-                  {setupErr}
+            {/* Real MySQL Connectivity Status (zero credentials exposed) */}
+            <div className={`rounded-2xl border p-4 text-xs space-y-2 ${
+              authStatus.dbConnected
+                ? 'bg-[#ECFDF5] border-[#10B981]/25 text-[#065F46]'
+                : 'bg-[#FEF2F2] border-[#DC2626]/20 text-[#991B1B]'
+            }`}>
+              <div className="flex items-center justify-between gap-2">
+                <div className="flex items-center gap-2 font-bold">
+                  {checkingDb ? (
+                    <Loader2 className="w-4 h-4 animate-spin" />
+                  ) : authStatus.dbConnected ? (
+                    <CheckCircle2 className="w-4 h-4 shrink-0" />
+                  ) : (
+                    <AlertTriangle className="w-4 h-4 shrink-0" />
+                  )}
+                  <span>
+                    {authStatus.dbConnected
+                      ? 'MySQL Connected (Ready to Install)'
+                      : 'MySQL Not Connected Yet'}
+                  </span>
                 </div>
-              )}
-              <button type="submit" disabled={settingUp} className={`${btnPrimaryCls} w-full py-3`}>
-                {settingUp ? 'Creating Super Admin...' : 'Create Super Administrator'}
-              </button>
-            </form>
+                <button
+                  type="button"
+                  onClick={refreshAuthStatus}
+                  className="text-[11px] font-bold underline cursor-pointer"
+                >
+                  Re-test
+                </button>
+              </div>
+              <p>
+                {dbCheck?.database?.message || authStatus.error || (authStatus.dbConnected
+                  ? `Database verified · ${dbCheck?.database?.tables_count ?? 0} tables detected · ${authStatus.timezone || 'Asia/Kolkata'} · ${authStatus.defaultCurrency || 'INR'}`
+                  : 'Configure DB_HOST, DB_PORT, DB_NAME, DB_USER, and DB_PASS in your server .env file outside public_html, then click Re-test.')}
+              </p>
+            </div>
+
+            {authStatus.dbConnected && (
+              <form onSubmit={handleSetup} className="space-y-4">
+                {authStatus.requiresInstallToken && (
+                  <div>
+                    <label className={labelCls}>Installation Token (from server .env INSTALL_TOKEN)</label>
+                    <input
+                      type="password"
+                      className={inputCls}
+                      value={installToken}
+                      onChange={(e) => setInstallToken(e.target.value)}
+                      required
+                    />
+                  </div>
+                )}
+                <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+                  <div>
+                    <label className={labelCls}>Admin Username</label>
+                    <input
+                      className={inputCls}
+                      autoComplete="username"
+                      value={setupUsername}
+                      onChange={(e) => setSetupUsername(e.target.value)}
+                      required
+                    />
+                  </div>
+                  <div>
+                    <label className={labelCls}>Full Name</label>
+                    <input
+                      className={inputCls}
+                      value={setupFullName}
+                      onChange={(e) => setSetupFullName(e.target.value)}
+                      required
+                    />
+                  </div>
+                </div>
+                <div>
+                  <label className={labelCls}>Administrator Email</label>
+                  <input
+                    type="email"
+                    className={inputCls}
+                    value={setupEmail}
+                    onChange={(e) => setSetupEmail(e.target.value)}
+                    required
+                  />
+                </div>
+                <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+                  <div>
+                    <label className={labelCls}>Password (min 8 chars)</label>
+                    <input
+                      type="password"
+                      className={inputCls}
+                      autoComplete="new-password"
+                      value={setupPass}
+                      onChange={(e) => setSetupPass(e.target.value)}
+                      required
+                    />
+                  </div>
+                  <div>
+                    <label className={labelCls}>Confirm Password</label>
+                    <input
+                      type="password"
+                      className={inputCls}
+                      autoComplete="new-password"
+                      value={setupConfirm}
+                      onChange={(e) => setSetupConfirm(e.target.value)}
+                      required
+                    />
+                  </div>
+                </div>
+                <label className="flex items-center gap-2 text-xs text-[#6E6E73] cursor-pointer">
+                  <input
+                    type="checkbox"
+                    checked={requirePwChange}
+                    onChange={(e) => setRequirePwChange(e.target.checked)}
+                  />
+                  Require password change on first sign-in (check if using a temporary setup password)
+                </label>
+                {setupErr && (
+                  <div className="rounded-xl bg-[#FEF2F2] border border-[#DC2626]/20 px-3.5 py-2.5 text-xs text-[#991B1B]">
+                    {setupErr}
+                  </div>
+                )}
+                <button type="submit" disabled={settingUp} className={`${btnPrimaryCls} w-full py-3`}>
+                  {settingUp ? 'Installing Database & Locking Setup...' : 'Run Secure Installation'}
+                </button>
+              </form>
+            )}
 
             <button
               type="button"
@@ -806,13 +888,17 @@ export function EnterpriseAdmin({
       </div>
 
       <ModalShell
-        open={showChangePw}
-        title="Change Password"
+        open={showChangePw || (authStatus.isLive && Boolean(user.must_change_password))}
+        title={user.must_change_password ? 'Password Change Required' : 'Change Password'}
         size="md"
-        onClose={() => setShowChangePw(false)}
+        onClose={() => {
+          if (!(authStatus.isLive && user.must_change_password)) setShowChangePw(false);
+        }}
         footer={
           <>
-            <button type="button" onClick={() => setShowChangePw(false)} className={btnSecondaryCls}>Later</button>
+            {!(authStatus.isLive && user.must_change_password) && (
+              <button type="button" onClick={() => setShowChangePw(false)} className={btnSecondaryCls}>Later</button>
+            )}
             <button type="button" disabled={savingPw} onClick={handlePasswordChange} className={btnPrimaryCls}>
               {savingPw ? 'Updating...' : 'Update Password'}
             </button>

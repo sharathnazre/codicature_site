@@ -29,17 +29,19 @@ if ($wwwVariant && $wwwVariant !== $appUrl && !in_array($wwwVariant, $origins, t
 }
 
 return [
-    'app_env' => envValue('APP_ENV', 'production'),
-    'app_url' => $appUrl,
-    'timezone' => envValue('APP_TIMEZONE', 'Asia/Kolkata'),
+    'app_env'          => envValue('APP_ENV', 'production'),
+    'app_url'          => $appUrl,
+    'timezone'         => envValue('APP_TIMEZONE', 'Asia/Kolkata'),
+    'default_currency' => strtoupper(envValue('DEFAULT_CURRENCY', 'INR')),
 
     'db' => [
+        'engine'  => strtolower(envValue('DB_ENGINE', 'mysql')),
         'host'    => envValue('DB_HOST', envValue('CODICATURE_DB_HOST', 'localhost')),
         'port'    => (int)envValue('DB_PORT', envValue('CODICATURE_DB_PORT', '3306')),
         'name'    => envValue('DB_NAME', envValue('CODICATURE_DB_NAME', '')),
         'user'    => envValue('DB_USER', envValue('CODICATURE_DB_USER', '')),
         'pass'    => envValue('DB_PASS', envValue('CODICATURE_DB_PASS', '')),
-        'charset' => 'utf8mb4',
+        'charset' => envValue('DB_CHARSET', 'utf8mb4'),
     ],
 
     // Dynamic exact origin allowlist (never '*' for authenticated APIs)
@@ -47,6 +49,9 @@ return [
 
     // Token lifetime in hours
     'token_ttl_hours' => max(1, (int)envValue('TOKEN_TTL_HOURS', '24')),
+
+    // Optional one-time installer protection token (set in .env for production)
+    'install_token' => envValue('INSTALL_TOKEN', ''),
 
     // Optional secret for HTTP-triggered cron; leave blank to enforce CLI-only cron
     'cron_secret' => envValue('CRON_SECRET', envValue('CODICATURE_CRON_SECRET', '')),

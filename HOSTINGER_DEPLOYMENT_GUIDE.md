@@ -1,33 +1,30 @@
-# codiCature — Hostinger Business Production Deployment Guide
+# codiCature — Hostinger Business Deployment & MySQL Installation Guide
 
-Complete checklist to replace WordPress on **`codicature.com`** with this independent, MySQL-backed React + PHP 8.2+ platform on **Hostinger Business Hosting** (staging first, then production cutover with fast rollback).
-
----
-
-## Architecture & Hosting Compatibility
-
-- **Runtime on Hostinger:** Static compiled React SPA (`dist/`) + PHP 8.2+ REST API (`/api/*.php`) + MySQL/MariaDB (`InnoDB`, `utf8mb4`) + Apache/LiteSpeed `.htaccess` + Cron Jobs.
-- **Zero WordPress dependency.** Zero Google AI Studio preview infrastructure required in production.
-- **Zero persistent Node.js server required.** Do **not** run `npm start` or Express on Hostinger.
-- **URL-agnostic:** The compiled frontend automatically calls same-origin `/api` on any domain (`staging.codicature.com`, `codicature.com`, etc.), and the PHP backend derives URLs dynamically from `.env` (`APP_URL`) or the incoming request host — no hardcoded URL changes needed when promoting from staging to production.
-
-### Unused Template Dependencies in `package.json`
-The following packages exist in `package.json` from the starter workspace template, are **never imported by the frontend or bundled into `dist/`**, and are not needed on Hostinger:
-- `@google/genai`
-- `express`
-- `dotenv`
-- `@types/express`
-
-They are only present in the local build repo and have zero impact on the uploaded production files.
+Complete, zero-WordPress production deployment guide tailored to your Hostinger Business hosting MySQL database. **Your existing WordPress site is never touched during development or staging.**
 
 ---
 
-## Step 1 — Full Backup of Existing WordPress Site (Mandatory)
+## Target Production Configuration
 
-1. Log in to **Hostinger hPanel → Websites → `codicature.com` → Files → Backups**.
-2. Generate and download a **Full File Backup** of `public_html` (WordPress files, `wp-content/uploads`, `.htaccess`, `wp-config.php`).
-3. Open **phpMyAdmin** for the current WordPress database → **Export → Custom → Gzipped SQL** and download it safely offline.
-4. Keep a list of your existing WordPress public page URLs (from WordPress **Pages/Posts** or `sitemap_index.xml`) so you can configure exact **301 redirects** to the new URLs.
+| Setting | Value |
+| --- | --- |
+| Domain | `https://codicature.com` |
+| Database engine | MySQL (`InnoDB`, `utf8mb4_unicode_ci`) |
+| Database host | `srv1493.hstgr.io` |
+| Database port | `3306` |
+| Database name | `u732498060_codisite` |
+| Database username | `u732498060_codisite` |
+| Database password | Configured **only** inside server `.env` (never in code or browser) |
+| Timezone | `Asia/Kolkata` (`+05:30`) |
+| Default currency | `INR` |
+
+---
+
+## Step 1 — Back Up Existing WordPress (Do Not Remove Yet)
+
+1. In **Hostinger hPanel → Files → Backups**, create and download a full backup of your current `public_html` WordPress files.
+2. In **phpMyAdmin**, export the existing WordPress MySQL database (`.sql.gz`) and save it offline.
+3. Save a list of active WordPress URLs so you can add exact **301 redirects** inside **Admin → Hostinger Setup** after install.
 
 ---
 
@@ -38,142 +35,125 @@ npm install
 npm run build
 ```
 
-Verify the generated `dist/` folder contains:
-- `index.html` and `assets/` (compiled JS/CSS + optimized images)
-- `.htaccess` (HTTPS, security headers, `.env`/`.sql` blocking, `sitemap.xml` rewrite, and Apache front-controller routing via `/api/redirect_handler.php`)
+Generated production artifacts inside `dist/`:
+- `index.html` & `assets/` (compiled React SPA — **zero** DB credentials or Node.js runtime inside!)
+- `.htaccess`, `api/.htaccess`, `uploads/.htaccess` (HTTPS, security headers, blocks `.env`/`.sql`/`.md`, disables PHP inside `/uploads/`, routes SPA + 301 redirects)
+- `codicature_schema.sql` (complete standalone MySQL installer for phpMyAdmin or `/api/install.php`)
+- `migrations/` (`002_workspace_store_and_seo_redirects.sql`, `003_service_details_installments_and_system_settings.sql`)
+- `api/` (`env.php`, `config.php`, `db.php`, `db_test.php`, `install.php`, `auth.php`, `platform.php`, `users.php`, `upload.php`, `redirects.php`, `redirect_handler.php`, `sitemap.php`, `cron_renewals.php`, `backup.php`, `migrate.php`)
 - `robots.txt`
-- `schema_enterprise.sql` (fresh full MySQL schema)
-- `migrations/` (`002_workspace_store_and_seo_redirects.sql`)
-- `uploads/.htaccess` (blocks PHP/script execution inside uploads)
-- `api/` (all PHP endpoints + `.htaccess`)
+
+> **Note:** Starter template packages in `package.json` (`@google/genai`, `express`, `dotenv`, `@types/express`) are never bundled into `dist/` and are not needed on Hostinger.
 
 ---
 
-## Step 3 — Deploy to `staging.codicature.com` First
+## Step 3 — Configure Server Environment (`.env` OUTSIDE `public_html`)
 
-1. In Hostinger **hPanel → Domains → Subdomains**, create **`staging.codicature.com`** (with its own document root, e.g. `/home/uXXXXXXXXX/domains/staging.codicature.com/public_html`).
-2. Issue **Free SSL (HTTPS)** for `staging.codicature.com`.
-3. In **hPanel → Databases → Management**, create a **staging MySQL database** and user (e.g., `uXXXXXXXXX_cc_stage`). Grant full privileges to that user.
-4. Upload all **contents of `dist/`** (including hidden `.htaccess` files!) into `staging.codicature.com/public_html/`.
-5. **Create `.env` OUTSIDE `public_html`:**
-   - Place `.env` at `/home/uXXXXXXXXX/domains/staging.codicature.com/.env` (one folder above `public_html`, chmod `600`).
-   - Copy from `.env.production.example` and configure:
-     ```env
-     APP_ENV=staging
-     APP_URL=https://staging.codicature.com
-     CORS_ALLOWED_ORIGINS=https://staging.codicature.com
-     DB_HOST=127.0.0.1
-     DB_PORT=3306
-     DB_NAME=uXXXXXXXXX_cc_stage
-     DB_USER=uXXXXXXXXX_stage_user
-     DB_PASS=STRONG_RANDOM_DB_PASSWORD
-     SMTP_ENABLED=false
-     BACKUP_DIR=/home/uXXXXXXXXX/domains/staging.codicature.com/backups
-     CRON_SECRET=LONG_RANDOM_SECRET
-     ```
-6. **Import MySQL schema:**
-   - Open **phpMyAdmin** for the staging database and import `schema_enterprise.sql`.
-   - *(Optional SSH check for future updates)*:
-     ```bash
-     php /home/uXXXXXXXXX/domains/staging.codicature.com/public_html/api/migrate.php
-     ```
-7. **Remove installer SQL & migrations from public web access** (already blocked by `.htaccess`, and you may delete `public_html/schema_enterprise.sql` once imported).
-8. **First-Run Super Administrator Setup:**
-   - Visit `https://staging.codicature.com/admin`.
-   - The **Initial Admin Setup** wizard opens automatically when `users` is empty.
-   - Create your Super Administrator account with a strong unique password. The wizard **locks permanently** immediately after the first user is created.
-   - Signing in automatically seeds the clean starter CMS structure into MySQL (`workspace_store` + mirrored normalized tables).
-9. **Staging QA Verification Checklist:**
-   - Public pages load over HTTPS with crisp Apple-inspired layout (zero admin links or client portal links visible).
-   - Direct refresh on `/services/...`, `/about`, `/contact` works via Apache rewrite.
-   - Submit an enquiry on `/contact` → confirm it arrives in **Admin → Enquiries** and persists across page refresh.
-   - Upload an image in **Admin → Media Library** → confirm it saves to `public_html/uploads/YYYY/MM/` and renders publicly.
-   - Test **Admin → Clients / Subscriptions / Invoices / Payments** → confirm **MySQL Saved** status indicator in admin header and confirm client payments never auto-renew vendor services.
-   - Configure WordPress → new URL **301 Redirects** in **Admin → Hostinger Setup → SEO 301 / 302 Redirects** and test with `curl -I https://staging.codicature.com/old-slug`.
-   - Confirm `https://staging.codicature.com/sitemap.xml` returns valid XML with staging URLs (and excludes `/admin`).
-   - Confirm `https://staging.codicature.com/.env` and `/schema_enterprise.sql` return `403`/`404`.
-   - Confirm PHP `cron_renewals.php` runs cleanly via SSH without errors.
+Create `/home/u732498060/domains/codicature.com/.env` (one level **above** `public_html`, permission **`600`**) using `.env.example`:
+
+```env
+APP_ENV=production
+APP_URL=https://codicature.com
+APP_TIMEZONE=Asia/Kolkata
+DEFAULT_CURRENCY=INR
+ALLOWED_ORIGINS=https://codicature.com,https://www.codicature.com
+
+DB_ENGINE=mysql
+DB_HOST=srv1493.hstgr.io
+DB_PORT=3306
+DB_NAME=u732498060_codisite
+DB_USER=u732498060_codisite
+DB_PASS=YOUR_SECURE_HOSTINGER_MYSQL_PASSWORD
+DB_CHARSET=utf8mb4
+
+TOKEN_TTL_HOURS=24
+INSTALL_TOKEN=GENERATE_A_LONG_RANDOM_SETUP_TOKEN
+CRON_SECRET=
+
+SMTP_ENABLED=true
+SMTP_HOST=smtp.hostinger.com
+SMTP_PORT=587
+SMTP_ENCRYPTION=tls
+SMTP_USER=info@codicature.com
+SMTP_PASS=YOUR_EMAIL_PASSWORD
+SMTP_FROM_NAME=codiCature
+SMTP_FROM_EMAIL=info@codicature.com
+
+UPLOAD_MAX_BYTES=10485760
+BACKUP_DIR=/home/u732498060/codicature_backups
+```
+
+> **Note:** If you deploy to `staging.codicature.com` first, set `APP_ENV=staging`, `APP_URL=https://staging.codicature.com`, `ALLOWED_ORIGINS=https://staging.codicature.com`, and `SMTP_ENABLED=false` inside staging's `.env`.
 
 ---
 
-## Step 4 — Production Cutover to `codicature.com`
+## Step 4 — Database Installation (Two Options)
 
-1. In **hPanel → Databases**, create a **production MySQL database** and user (separate from staging).
-2. Create `/home/uXXXXXXXXX/domains/codicature.com/.env` (outside `public_html`, chmod `600`):
-   ```env
-   APP_ENV=production
-   APP_URL=https://codicature.com
-   CORS_ALLOWED_ORIGINS=https://codicature.com,https://www.codicature.com
-   DB_HOST=127.0.0.1
-   DB_PORT=3306
-   DB_NAME=uXXXXXXXXX_cc_prod
-   DB_USER=uXXXXXXXXX_prod_user
-   DB_PASS=STRONG_RANDOM_PROD_DB_PASSWORD
-   SMTP_ENABLED=true
-   SMTP_FROM_EMAIL=info@codicature.com
-   SMTP_FROM_NAME=codiCature
-   BACKUP_DIR=/home/uXXXXXXXXX/domains/codicature.com/backups
-   CRON_SECRET=DIFFERENT_LONG_RANDOM_SECRET
+### Option A — Automated Secure Initial Installer (Recommended)
+1. Upload the contents of `dist/` (including hidden `.htaccess` files!) to your target subdomain/domain `public_html/`.
+2. Visit **`/admin`** in your browser.
+3. The **codiCature Initial Installer** automatically:
+   - Tests live MySQL connectivity via `/api/db_test.php` (zero credentials exposed).
+   - Verifies PHP 8.1+ (8.2+ recommended), `pdo_mysql`, `mbstring`, `openssl`, `fileinfo`, and writable `uploads/`.
+   - Requires your `.env` `INSTALL_TOKEN` if configured.
+   - Creates missing tables safely from `codicature_schema.sql` (`CREATE TABLE IF NOT EXISTS` — never deletes or overwrites existing records).
+   - Runs pending migrations from `/migrations/`.
+   - Initializes default settings (`Asia/Kolkata`, `INR`, GST defaults, invoice sequence `CC/2026-27`).
+   - Creates your initial Super Administrator account (hashed password only via `password_hash()`).
+     - **Development setup option:** If you use a temporary setup password (for example `admin` / temporary password), check **"Require password change on first sign-in"** so the portal enforces a mandatory password update before allowing any edits.
+   - Seeds default website content and theme **only** if `workspace_store` is empty.
+   - Locks installation permanently inside `system_install_state`.
+
+### Option B — Manual Import via Hostinger phpMyAdmin
+1. Open **hPanel → Databases → phpMyAdmin** for **`u732498060_codisite`**.
+2. Go to **Import**, upload **`public/codicature_schema.sql`**, and click **Go**.
+3. Confirm all tables use `InnoDB` and `utf8mb4_unicode_ci`.
+4. Visit `/admin` to complete the one-time Super Administrator account creation (existing tables are preserved untouched).
+5. For future upgrades, run via SSH:
+   ```bash
+   /usr/bin/php /home/u732498060/domains/codicature.com/public_html/api/migrate.php
    ```
-3. **Database migration:**
-   - Either import `schema_enterprise.sql` fresh into the production DB and complete the one-time Super Admin wizard at `https://codicature.com/admin`, **OR**
-   - Export your tested staging MySQL DB (`mysqldump`) and import it into the production DB so your verified CMS content, images, and 301 redirects move over immediately.
-   - Also copy verified `staging.codicature.com/public_html/uploads/` into `codicature.com/public_html/uploads/` if you uploaded new media on staging.
-4. **Swap WordPress out cleanly (zero-data-loss cutover):**
-   - Via SSH or Hostinger File Manager, move/rename the existing WordPress directory:
-     ```bash
-     mv ~/domains/codicature.com/public_html ~/domains/codicature.com/public_html_wp_backup
-     mkdir ~/domains/codicature.com/public_html
-     ```
-   - Upload the contents of `dist/` (including hidden `.htaccess` files!) into `~/domains/codicature.com/public_html/`.
-   - Ensure `public_html/uploads/` is writable (`755`).
-   - Verify `.htaccess` and `/api/config.php` permissions (`644` / `600` for `.env`).
-5. **Email delivery note:**
-   - `cron_renewals.php` sends renewal emails via PHP `mail()` when `SMTP_ENABLED=true`. Ensure **SPF, DKIM, and DMARC** DNS records are enabled for `codicature.com` in Hostinger hPanel.
-   - If you later move to an external authenticated SMTP relay (Google Workspace, Zoho, SendGrid, etc.), swap `sendConfiguredEmail()` in `/api/cron_renewals.php` to use PHPMailer over TLS port 587 with `SMTP_HOST`, `SMTP_USER`, and `SMTP_PASS` from `.env`.
+
+> **Security cleanup after install:** Remove `INSTALL_TOKEN` from `.env`, and optionally delete `public_html/codicature_schema.sql` (direct HTTP access to `.sql` is already blocked by `.htaccess`).
 
 ---
 
-## Step 5 — Hostinger Cron Jobs & Automated Backups
+## Step 5 — Verify Live MySQL Connectivity
 
-In **Hostinger hPanel → Advanced → Cron Jobs**:
+Inside **Admin → Hostinger Setup**, click **Test Connection** (calls `/api/db_test.php`). It verifies:
+- Real MySQL connectivity (`SELECT 1`), server version, `utf8mb4` charset, `+05:30` session timezone, `INR` currency, and table count.
+- PHP version & required extensions.
+- **Never** displays DB host, username, password, or DSN.
+
+---
+
+## Step 6 — Cron Jobs & Automated Backups (hPanel → Advanced → Cron Jobs)
 
 1. **Daily renewal alerts (09:00 IST / 03:30 UTC):**
    ```bash
-   /usr/bin/php /home/uXXXXXXXXX/domains/codicature.com/public_html/api/cron_renewals.php >/dev/null 2>&1
+   /usr/bin/php /home/u732498060/domains/codicature.com/public_html/api/cron_renewals.php >/dev/null 2>&1
    ```
-2. **Nightly MySQL backup (outside `public_html`, retained 30 days):**
+   *(Ensure SPF/DKIM/DMARC are configured for `codicature.com` in hPanel so PHP `mail()` delivers cleanly.)*
+2. **Nightly MySQL backup (outside `public_html`, 30-day retention):**
    ```bash
-   mysqldump -u uXXXXXXXXX_prod_user -p'YOUR_DB_PASS' uXXXXXXXXX_cc_prod | gzip > /home/uXXXXXXXXX/domains/codicature.com/backups/cc_$(date +\%F).sql.gz && find /home/uXXXXXXXXX/domains/codicature.com/backups/ -name 'cc_*.sql.gz' -mtime +30 -delete
+   mysqldump -h srv1493.hstgr.io -P 3306 -u u732498060_codisite -p'YOUR_DB_PASS' u732498060_codisite | gzip > /home/u732498060/codicature_backups/cc_$(date +\%F).sql.gz && find /home/u732498060/codicature_backups/ -name 'cc_*.sql.gz' -mtime +30 -delete
    ```
-   *(For maximum security, store DB credentials in `~/.my.cnf` chmod `600` so the password does not appear in the cron command line.)*
-3. **On-demand backups:** Use **Admin → Backups** to download a full JSON snapshot from MySQL and archive a copy in `BACKUP_DIR` outside `public_html`.
+   *(For strongest security, place credentials in `~/.my.cnf` with `chmod 600` instead of inline `-p`.)*
 
 ---
 
-## Step 6 — Rollback Plan (Under 5 Minutes)
+## Step 7 — Safe Cutover & Instant Rollback
 
-If anything unexpected occurs during cutover:
+When ready to replace WordPress after staging QA passes:
+```bash
+mv ~/domains/codicature.com/public_html ~/domains/codicature.com/public_html_wp_backup
+mkdir ~/domains/codicature.com/public_html
+```
+Upload the verified `dist/` contents into the new `public_html/`, copy verified `uploads/` media from staging, configure WordPress **301 Redirects** in **Admin → Hostinger Setup**, and submit `https://codicature.com/sitemap.xml` in Google Search Console.
 
-1. Rename the new web root aside:
-   ```bash
-   mv ~/domains/codicature.com/public_html ~/domains/codicature.com/public_html_new_failed
-   ```
-2. Restore WordPress instantly:
-   ```bash
-   mv ~/domains/codicature.com/public_html_wp_backup ~/domains/codicature.com/public_html
-   ```
-3. WordPress uses its own untouched MySQL database, so **`codicature.com` immediately resumes serving WordPress** with zero data loss.
-4. Inspect PHP error logs in **hPanel → Advanced → PHP Configuration / Error Log**, resolve on `staging.codicature.com`, and re-attempt cutover.
-5. Keep `public_html_wp_backup` and the WordPress SQL backup for **at least 30 days** post-launch before archiving offline.
-
----
-
-## Post-Launch Verification
-
-- Verify `https://codicature.com/sitemap.xml` emits `https://codicature.com/...` URLs and submit it in **Google Search Console**.
-- Test 5–10 top legacy WordPress URLs return HTTP **`301 Moved Permanently`** to their new pages.
-- Confirm `https://codicature.com/robots.txt` blocks `/admin`, `/api/`, and `/migrations/`.
-- Confirm `X-Robots-Tag: noindex, nofollow` is sent on `/admin`.
-- Delete `public_html/schema_enterprise.sql` after confirming DB import is complete.
-- Once production is stable, password-protect or remove `staging.codicature.com` so search engines do not index a duplicate site.
+**Rollback (< 5 minutes):**
+```bash
+mv ~/domains/codicature.com/public_html ~/domains/codicature.com/public_html_new_failed
+mv ~/domains/codicature.com/public_html_wp_backup ~/domains/codicature.com/public_html
+```
+Your WordPress database remains untouched, so the original site resumes immediately. Keep `public_html_wp_backup` for at least 30 days.

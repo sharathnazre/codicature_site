@@ -67,6 +67,8 @@ export function setSavedApiBaseUrl(url) {
 export const API_CONFIG = {
   endpoints: {
     auth: '/auth.php',
+    dbTest: '/db_test.php',
+    install: '/install.php',
     platform: '/platform.php',
     upload: '/upload.php',
     redirects: '/redirects.php',

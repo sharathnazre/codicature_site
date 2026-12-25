@@ -385,17 +385,162 @@ export function canAccessModule(user: EnterpriseUser | null, moduleKey: ModuleKe
   return roleDef ? roleDef.modules.includes(moduleKey) : false;
 }
 
-export async function checkApiAuthStatus(): Promise<{ isLive: boolean; needsSetup: boolean; env?: string }> {
+export interface DbTestResult {
+  ok: boolean;
+  environment?: string;
+  timezone?: string;
+  default_currency?: string;
+  checked_at?: string;
+  requirements?: {
+    php_version_ok: boolean;
+    php_version: string;
+    ext_pdo: boolean;
+    ext_pdo_mysql: boolean;
+    ext_json: boolean;
+    ext_mbstring: boolean;
+    ext_openssl: boolean;
+    ext_fileinfo: boolean;
+    uploads_writable: boolean;
+    env_configured: boolean;
+    schema_file_exists: boolean;
+  };
+  database?: {
+    connected: boolean;
+    error_code: string | null;
+    message: string;
+    server_version: string | null;
+    charset: string | null;
+    session_tz: string | null;
+    tables_count: number;
+    missing_tables: string[];
+    missing_tables_count?: number;
+    schema_ready: boolean;
+    is_installed: boolean;
+    users_count: number;
+    workspace_ready: boolean;
+  };
+  error?: string;
+}
+
+export interface ApiAuthStatus {
+  isLive: boolean;
+  dbConnected: boolean;
+  schemaReady: boolean;
+  isInstalled: boolean;
+  needsSetup: boolean;
+  requiresInstallToken: boolean;
+  env?: string;
+  timezone?: string;
+  defaultCurrency?: string;
+  error?: string;
+}
+
+export async function testDatabaseConnection(): Promise<DbTestResult> {
   const baseUrl = getSavedApiBaseUrl();
-  if (!baseUrl) return { isLive: false, needsSetup: false };
+  if (!baseUrl) {
+    return {
+      ok: false,
+      error: 'Running in local preview mode (no live PHP API endpoint active). Live MySQL connectivity can only be tested on Hostinger or a PHP server.',
+    };
+  }
+  const headers: Record<string, string> = {};
+  if (memoryToken) {
+    headers.Authorization = `Bearer ${memoryToken}`;
+  }
+  const res = await fetch(`${baseUrl}/db_test.php`, { headers, cache: 'no-store' });
+  const data = await res.json().catch(() => null);
+  if (!data) {
+    return { ok: false, error: 'Database test endpoint returned an unexpected response. Confirm /api/db_test.php is uploaded.' };
+  }
+  return data as DbTestResult;
+}
+
+export async function checkApiAuthStatus(): Promise<ApiAuthStatus> {
+  const baseUrl = getSavedApiBaseUrl();
+  if (!baseUrl) {
+    return {
+      isLive: false,
+      dbConnected: false,
+      schemaReady: false,
+      isInstalled: false,
+      needsSetup: false,
+      requiresInstallToken: false,
+    };
+  }
   try {
     const res = await fetch(`${baseUrl}/auth.php?action=status`, { cache: 'no-store' });
-    if (!res.ok) return { isLive: true, needsSetup: false };
+    if (!res.ok) {
+      return {
+        isLive: true,
+        dbConnected: false,
+        schemaReady: false,
+        isInstalled: false,
+        needsSetup: true,
+        requiresInstallToken: false,
+        error: 'PHP API returned an error. Check server .env configuration.',
+      };
+    }
     const data = await res.json();
-    return { isLive: true, needsSetup: Boolean(data.needs_setup), env: data.env };
+    return {
+      isLive: true,
+      dbConnected: Boolean(data.db_connected ?? data.ok),
+      schemaReady: Boolean(data.schema_ready),
+      isInstalled: Boolean(data.is_installed),
+      needsSetup: Boolean(data.needs_setup),
+      requiresInstallToken: Boolean(data.requires_install_token),
+      env: data.env,
+      timezone: data.timezone,
+      defaultCurrency: data.default_currency,
+      error: data.error,
+    };
   } catch {
-    return { isLive: true, needsSetup: false };
+    return {
+      isLive: true,
+      dbConnected: false,
+      schemaReady: false,
+      isInstalled: false,
+      needsSetup: true,
+      requiresInstallToken: false,
+      error: 'Unable to reach /api/auth.php.',
+    };
   }
+}
+
+export async function runInitialInstall(payload: {
+  username: string;
+  full_name: string;
+  email: string;
+  password: string;
+  require_password_change?: boolean;
+  install_token?: string;
+}): Promise<{ message: string; migrations_applied: string[]; content_seeded: boolean }> {
+  const baseUrl = getSavedApiBaseUrl();
+  if (!baseUrl) throw new Error('Installer requires a live MySQL PHP API connection.');
+  const headers: Record<string, string> = { 'Content-Type': 'application/json' };
+  if (payload.install_token) {
+    headers['X-Install-Token'] = payload.install_token.trim();
+  }
+  const starter = createInitialEnterpriseState();
+  const res = await fetch(`${baseUrl}/install.php?action=install`, {
+    method: 'POST',
+    headers,
+    body: JSON.stringify({
+      username: payload.username,
+      full_name: payload.full_name,
+      email: payload.email,
+      password: payload.password,
+      require_password_change: Boolean(payload.require_password_change),
+      install_token: payload.install_token || '',
+      initial_state: starter,
+    }),
+  });
+  const data = await res.json().catch(() => ({}));
+  if (!res.ok) throw new Error(data.error || 'Initial installation failed.');
+  return {
+    message: data.message || 'Installation completed.',
+    migrations_applied: Array.isArray(data.migrations_applied) ? data.migrations_applied : [],
+    content_seeded: Boolean(data.content_seeded),
+  };
 }
 
 export async function setupFirstAdmin(payload: {

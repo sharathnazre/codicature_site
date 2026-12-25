@@ -12,6 +12,10 @@ import {
   KeyRound,
   Mail,
   MessageSquare,
+  CheckCircle2,
+  AlertTriangle,
+  Loader2,
+  RefreshCw,
 } from 'lucide-react';
 import {
   BackupRecord,
@@ -21,6 +25,7 @@ import {
   InvoiceTemplate,
 } from '../../types/enterprise';
 import {
+  DbTestResult,
   deleteRedirect,
   deleteUserAccount,
   listRedirects,
@@ -31,6 +36,7 @@ import {
   saveRedirect,
   saveUserAccount,
   SeoRedirect,
+  testDatabaseConnection,
 } from '../../services/platformStore';
 import { getSavedApiBaseUrl, setSavedApiBaseUrl } from '../../config/api.js';
 import {
@@ -713,6 +719,19 @@ export function HostingerSetupPanel() {
   const [redirects, setRedirects] = useState<SeoRedirect[]>([]);
   const [redirForm, setRedirForm] = useState({ source_path: '', target_url: '', status_code: 301 as 301 | 302, notes: '' });
   const [notice, setNotice] = useState<{ type: 'success' | 'error'; text: string } | null>(null);
+  const [dbTest, setDbTest] = useState<DbTestResult | null>(null);
+  const [testingDb, setTestingDb] = useState(false);
+
+  const runDbTest = async () => {
+    setTestingDb(true);
+    try {
+      setDbTest(await testDatabaseConnection());
+    } catch {
+      setDbTest({ ok: false, error: 'Database connectivity check failed.' });
+    } finally {
+      setTestingDb(false);
+    }
+  };
 
   const reloadRedirects = async () => {
     try {
@@ -742,21 +761,90 @@ export function HostingerSetupPanel() {
   };
 
   const artifacts = [
-    { name: 'Enterprise MySQL Schema (45+ Tables)', file: '/schema_enterprise.sql' },
-    { name: 'SQL Migration 002 (Workspace + 301 Redirects)', file: '/migrations/002_workspace_store_and_seo_redirects.sql' },
-    { name: 'Database ER Diagram (Mermaid)', file: '/ER_DIAGRAM.md' },
-    { name: 'Unified PHP REST API (Public + Admin)', file: '/api/platform.php' },
-    { name: 'Dynamic XML Sitemap Generator', file: '/api/sitemap.php' },
-    { name: 'Hostinger Deployment Reference', file: '/api/README.md' },
+    { name: 'Complete MySQL Installer (codicature_schema.sql)', file: '/codicature_schema.sql' },
+    { name: 'Migration 003 (Domains, Email, Cloud, Installments)', file: '/migrations/003_service_details_installments_and_system_settings.sql' },
+    { name: 'Migration 002 (Workspace + 301 Redirects)', file: '/migrations/002_workspace_store_and_seo_redirects.sql' },
+    { name: 'Initial Installer API (/api/install.php)', file: '/api/install.php' },
+    { name: 'DB Connection Test API (/api/db_test.php)', file: '/api/db_test.php' },
+    { name: 'Unified PHP REST API (/api/platform.php)', file: '/api/platform.php' },
   ];
 
   return (
     <div className="space-y-6">
       <SectionHeader
         title="Hostinger Production Setup & SEO 301 Redirects"
-        description="On staging.codicature.com and codicature.com, the app automatically connects to same-origin /api with zero hardcoded URLs."
+        description="On codicature.com and staging.codicature.com, the app connects automatically to same-origin /api using server-side .env credentials (never exposed to the browser)."
       />
       <InlineNotice notice={notice} onDismiss={() => setNotice(null)} />
+
+      {/* Live Database Connection Test (Zero Credentials Exposed) */}
+      <div className={`${cardCls} p-5 space-y-4`}>
+        <div className="flex flex-wrap items-center justify-between gap-3">
+          <div>
+            <h3 className="text-base font-bold text-[#1D1D1F] flex items-center gap-2">
+              <Database className="w-4 h-4 text-[#007AFF]" /> MySQL Database Connection Test
+            </h3>
+            <p className="text-xs text-[#6E6E73] mt-0.5">
+              Validates server-side MySQL connectivity, PHP extensions, charset, timezone, and table readiness without revealing credentials.
+            </p>
+          </div>
+          <button type="button" disabled={testingDb} onClick={runDbTest} className={btnPrimaryCls}>
+            {testingDb ? <Loader2 className="w-4 h-4 animate-spin" /> : <RefreshCw className="w-4 h-4" />}
+            {testingDb ? 'Testing…' : 'Test Connection'}
+          </button>
+        </div>
+
+        {dbTest && (
+          <div className={`rounded-2xl border p-4 space-y-3 text-xs ${
+            dbTest.ok && dbTest.database?.connected
+              ? 'bg-[#ECFDF5] border-[#10B981]/25 text-[#065F46]'
+              : 'bg-[#FEF2F2] border-[#DC2626]/20 text-[#991B1B]'
+          }`}>
+            <div className="flex items-center gap-2 font-bold text-sm">
+              {dbTest.ok && dbTest.database?.connected ? (
+                <CheckCircle2 className="w-4 h-4 shrink-0" />
+              ) : (
+                <AlertTriangle className="w-4 h-4 shrink-0" />
+              )}
+              <span>
+                {dbTest.database?.message || dbTest.error || 'Connection not verified.'}
+              </span>
+            </div>
+
+            {dbTest.database?.connected && (
+              <div className="grid grid-cols-2 sm:grid-cols-4 gap-3 pt-2 border-t border-current/15 font-mono text-[11px]">
+                <div><span className="opacity-70 block">MySQL Version</span>{dbTest.database.server_version || '—'}</div>
+                <div><span className="opacity-70 block">Charset / TZ</span>{dbTest.database.charset} · {dbTest.database.session_tz}</div>
+                <div><span className="opacity-70 block">Currency</span>{dbTest.default_currency || 'INR'}</div>
+                <div><span className="opacity-70 block">Tables Present</span>{dbTest.database.tables_count}</div>
+              </div>
+            )}
+
+            {dbTest.requirements && (
+              <div className="flex flex-wrap gap-2 pt-2 border-t border-current/15 text-[11px]">
+                {[
+                  ['PHP ' + dbTest.requirements.php_version, dbTest.requirements.php_version_ok],
+                  ['PDO MySQL', dbTest.requirements.ext_pdo_mysql],
+                  ['mbstring', dbTest.requirements.ext_mbstring],
+                  ['openssl', dbTest.requirements.ext_openssl],
+                  ['fileinfo', dbTest.requirements.ext_fileinfo],
+                  ['uploads writable', dbTest.requirements.uploads_writable],
+                  ['.env configured', dbTest.requirements.env_configured],
+                ].map(([label, ok]) => (
+                  <span
+                    key={String(label)}
+                    className={`rounded-full px-2.5 py-0.5 font-semibold border ${
+                      ok ? 'bg-white/70 border-[#10B981]/30 text-[#065F46]' : 'bg-white/70 border-[#DC2626]/30 text-[#991B1B]'
+                    }`}
+                  >
+                    {ok ? '✓' : '✕'} {label}
+                  </span>
+                ))}
+              </div>
+            )}
+          </div>
+        )}
+      </div>
 
       <div className={`${cardCls} p-5 space-y-3`}>
         <h3 className="text-base font-bold text-[#1D1D1F] flex items-center gap-2"><KeyRound className="w-4 h-4 text-[#007AFF]" /> API Endpoint Override</h3>
@@ -779,7 +867,7 @@ export function HostingerSetupPanel() {
           </button>
         </div>
         <p className="text-xs text-[#6E6E73]">
-          Current mode: <strong className="text-[#123B5D]">{getSavedApiBaseUrl() ? `Live MySQL API (${getSavedApiBaseUrl()})` : 'Local Preview Mode'}</strong>
+          Current mode: <strong className="text-[#123B5D]">{getSavedApiBaseUrl() ? `Live MySQL API (${getSavedApiBaseUrl()})` : 'Local Preview Mode'}</strong> · Production `.sql` files are blocked from direct HTTP download by `.htaccess` for security; import `public/codicature_schema.sql` directly via phpMyAdmin or `/api/install.php`.
         </p>
       </div>
 
