@@ -70,6 +70,7 @@ jobs:
             "dist/api/diagnostics.php"
             "dist/api/smtp_mailer.php"
             "dist/api/auth.php"
+            "dist/api/auth_helper.php"
             "dist/api/platform.php"
             "dist/api/users.php"
             "dist/api/upload.php"
@@ -88,8 +89,21 @@ jobs:
             fi
           done
 
+          # Guarantee compiled SPA output (never raw Vite dev index.html / main.tsx)
           grep -q 'id="root"' dist/index.html || { echo "dist/index.html missing React root mount" >&2; exit 1; }
-          grep -q '/assets/' dist/index.html || { echo "dist/index.html missing compiled /assets/ bundle reference" >&2; exit 1; }
+          grep -q '/assets/.*\.js' dist/index.html || { echo "dist/index.html missing compiled /assets/*.js bundle reference" >&2; exit 1; }
+          grep -q '/assets/.*\.css' dist/index.html || { echo "dist/index.html missing compiled /assets/*.css bundle reference" >&2; exit 1; }
+          if grep -qE 'main\.tsx|/src/' dist/index.html; then
+            echo "ERROR: dist/index.html still references raw Vite source (main.tsx or /src/)!" >&2
+            exit 1
+          fi
+          ls dist/assets/*.js >/dev/null 2>&1 || { echo "No compiled JS bundles in dist/assets/" >&2; exit 1; }
+          ls dist/assets/*.css >/dev/null 2>&1 || { echo "No compiled CSS bundles in dist/assets/" >&2; exit 1; }
+          if find dist -type f \( -name '*.ts' -o -name '*.tsx' \) | grep -q .; then
+            echo "ERROR: TypeScript source files detected inside dist/!" >&2
+            find dist -type f \( -name '*.ts' -o -name '*.tsx' \)
+            exit 1
+          fi
 
           if find dist -maxdepth 4 \( -name '.env' -o -name '.env.*' -o -name '*.pem' -o -name '*.key' -o -name 'node_modules' \) | grep -q .; then
             echo "Forbidden secret/dev file detected inside dist/!" >&2
