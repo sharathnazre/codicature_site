@@ -13,13 +13,19 @@ concurrency:
   group: production-deploy
   cancel-in-progress: false
 
+env:
+  SITE_URL: https://codicature.com
+  VITE_API_BASE_URL: /api
+
 jobs:
   build-and-publish:
     runs-on: ubuntu-latest
+    timeout-minutes: 15
     steps:
       - name: Checkout source (main)
         uses: actions/checkout@v4
         with:
+          ref: main
           persist-credentials: false
 
       - name: Setup Bun
@@ -40,7 +46,7 @@ jobs:
           extensions: pdo, pdo_mysql, openssl, mbstring, fileinfo
           coverage: none
 
-      - name: Validate PHP syntax
+      - name: Validate PHP syntax (all API & installer files)
         run: |
           set -euo pipefail
           find public/api deploy -type f -name '*.php' -print0 | xargs -0 -n1 php -l
@@ -48,13 +54,16 @@ jobs:
           php -l public/install.php
 
       - name: Build production frontend & PHP bundle
-        env:
-          VITE_API_BASE_URL: /api
-        run: bun run build
-
-      - name: Verify required production artifacts & security hygiene
         run: |
           set -euo pipefail
+          rm -rf dist
+          bun run build
+
+      - name: Verify compiled bundle, PHP endpoints, .htaccess & security hygiene
+        run: |
+          set -euo pipefail
+
+          # 1. Verify required core files exist in dist/
           required=(
             "dist/index.html"
             "dist/.htaccess"
@@ -89,42 +98,64 @@ jobs:
           )
           for path in "${required[@]}"; do
             if [ ! -f "$path" ]; then
-              echo "Missing required production file: $path" >&2
+              echo "ERROR: Missing required production file: $path" >&2
               exit 1
             fi
           done
 
-          # Guarantee compiled SPA output (never raw Vite dev index.html / main.tsx)
-          grep -q 'id="root"' dist/index.html || { echo "dist/index.html missing React root mount" >&2; exit 1; }
-          grep -q '/assets/.*\.js' dist/index.html || { echo "dist/index.html missing compiled /assets/*.js bundle reference" >&2; exit 1; }
-          grep -q '/assets/.*\.css' dist/index.html || { echo "dist/index.html missing compiled /assets/*.css bundle reference" >&2; exit 1; }
+          # 2. Dynamically verify EVERY PHP file in public/api/ made it into dist/api/
+          MISSING_PHP=0
+          while IFS= read -r src_php; do
+            fname="$(basename "$src_php")"
+            if [ ! -f "dist/api/$fname" ]; then
+              echo "ERROR: Missing PHP endpoint in dist/api/: $fname" >&2
+              MISSING_PHP=1
+            fi
+          done < <(find public/api -maxdepth 1 -type f -name '*.php' | sort)
+          if [ "$MISSING_PHP" -ne 0 ]; then
+            exit 1
+          fi
+
+          # 3. Guarantee compiled SPA output (never raw Vite dev index.html / main.tsx)
+          grep -q 'id="root"' dist/index.html || { echo "ERROR: dist/index.html missing React root mount" >&2; exit 1; }
+          grep -qE '/assets/[^"'\'']+\.js' dist/index.html || { echo "ERROR: dist/index.html missing compiled /assets/*.js bundle reference" >&2; exit 1; }
+          grep -qE '/assets/[^"'\'']+\.css' dist/index.html || { echo "ERROR: dist/index.html missing compiled /assets/*.css bundle reference" >&2; exit 1; }
           if grep -qE 'main\.tsx|/src/' dist/index.html; then
             echo "ERROR: dist/index.html still references raw Vite source (main.tsx or /src/)!" >&2
             exit 1
           fi
-          ls dist/assets/*.js >/dev/null 2>&1 || { echo "No compiled JS bundles in dist/assets/" >&2; exit 1; }
-          ls dist/assets/*.css >/dev/null 2>&1 || { echo "No compiled CSS bundles in dist/assets/" >&2; exit 1; }
+          ls dist/assets/*.js >/dev/null 2>&1 || { echo "ERROR: No compiled JS bundles in dist/assets/" >&2; exit 1; }
+          ls dist/assets/*.css >/dev/null 2>&1 || { echo "ERROR: No compiled CSS bundles in dist/assets/" >&2; exit 1; }
+
+          # 4. Block raw TypeScript source files from production output
           if find dist -type f \( -name '*.ts' -o -name '*.tsx' \) | grep -q .; then
             echo "ERROR: TypeScript source files detected inside dist/!" >&2
             find dist -type f \( -name '*.ts' -o -name '*.tsx' \)
             exit 1
           fi
 
+          # 5. Block secrets, env files, private keys, or node_modules
           if find dist -maxdepth 4 \( -name '.env' -o -name '.env.*' -o -name '*.pem' -o -name '*.key' -o -name 'node_modules' \) | grep -q .; then
-            echo "Forbidden secret/dev file detected inside dist/!" >&2
+            echo "ERROR: Forbidden secret/dev file detected inside dist/!" >&2
             find dist -maxdepth 4 \( -name '.env' -o -name '.env.*' -o -name '*.pem' -o -name '*.key' -o -name 'node_modules' \)
             exit 1
           fi
 
-      - name: Publish clean compiled dist/ root to production branch
-        env:
-          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          # 6. Verify SPA routing, API passthrough, and no-cache headers in .htaccess
+          grep -qF 'RewriteRule ^(setup|install)\.php$' dist/.htaccess || { echo "ERROR: Missing standalone installer rule in .htaccess" >&2; exit 1; }
+          grep -qF 'RewriteRule ^(install|admin)(/.*)?$ index.html' dist/.htaccess || { echo "ERROR: Missing /install and /admin SPA rule in .htaccess" >&2; exit 1; }
+          grep -qF 'RewriteRule ^ /api/redirect_handler.php' dist/.htaccess || { echo "ERROR: Missing SPA fallback rule in .htaccess" >&2; exit 1; }
+          grep -qF 'RewriteRule ^public/api/' dist/.htaccess || { echo "ERROR: Missing /public/api/ transition rule in .htaccess" >&2; exit 1; }
+          grep -qF 'index\.html|deploy-manifest\.json' dist/.htaccess || { echo "ERROR: Missing no-cache rule for index.html and deploy-manifest.json in .htaccess" >&2; exit 1; }
+
+      - name: Stage clean root & generate deploy-manifest.json
+        id: stage
         run: |
           set -euo pipefail
           STAGE_DIR="$(mktemp -d)"
           cp -a dist/. "$STAGE_DIR/"
 
-          # Remove non-runtime markdown documentation from published web root
+          # Remove non-runtime markdown docs from published web root
           rm -f "$STAGE_DIR/ER_DIAGRAM.md" "$STAGE_DIR/api/README.md"
 
           # Keep uploads directory present with PHP/script execution blocked
@@ -133,52 +164,202 @@ jobs:
             cp "public/uploads/.htaccess" "$STAGE_DIR/uploads/.htaccess"
           fi
 
-          # Protect private .env and user uploads during Hostinger Git redeploys
+          # Protect private .env and user uploads during Hostinger Git pulls
           printf '.env\n.env.*\nuploads/*\n!uploads/.htaccess\n' > "$STAGE_DIR/.gitignore"
 
-          # Double-check dotfiles, root assets, installers, migrations, and /api/ layout before committing
+          # Extract compiled bundle references & counts (no secrets)
+          JS_BUNDLE="$(grep -oE '/assets/[^"'\'']+\.js' "$STAGE_DIR/index.html" | head -n1)"
+          CSS_BUNDLE="$(grep -oE '/assets/[^"'\'']+\.css' "$STAGE_DIR/index.html" | head -n1)"
+          PHP_COUNT="$(find "$STAGE_DIR/api" -maxdepth 1 -type f -name '*.php' | wc -l | tr -d ' ')"
+          PKG_VERSION="$(node -p "require('./package.json').version || '1.0.0'")"
+          BUILD_VERSION="${PKG_VERSION}-build.${GITHUB_RUN_NUMBER}"
+          BUILT_AT="$(date -u +%Y-%m-%dT%H:%M:%SZ)"
+
+          node -e '
+            const fs = require("fs");
+            const manifest = {
+              app: "codiCature",
+              version: process.argv[2],
+              commit: process.argv[3],
+              short_commit: process.argv[3].slice(0, 7),
+              source_branch: "main",
+              branch: "production",
+              built_at: process.argv[4],
+              workflow_run_id: process.argv[5],
+              api_base_url: "/api",
+              js_bundle: process.argv[6],
+              css_bundle: process.argv[7],
+              php_endpoints_count: Number(process.argv[8]),
+            };
+            fs.writeFileSync(process.argv[1], JSON.stringify(manifest, null, 2) + "\n");
+          ' "$STAGE_DIR/deploy-manifest.json" \
+            "$BUILD_VERSION" \
+            "$GITHUB_SHA" \
+            "$BUILT_AT" \
+            "$GITHUB_RUN_ID" \
+            "$JS_BUNDLE" \
+            "$CSS_BUNDLE" \
+            "$PHP_COUNT"
+
+          # Final pre-publish safety assertions on staged root
           test -f "$STAGE_DIR/index.html"
+          test -f "$STAGE_DIR/deploy-manifest.json"
           test -f "$STAGE_DIR/.htaccess"
-          test -f "$STAGE_DIR/setup.php"
-          test -f "$STAGE_DIR/install.php"
-          test -d "$STAGE_DIR/assets"
-          test -d "$STAGE_DIR/migrations"
-          test -f "$STAGE_DIR/api/install.php"
-          test -f "$STAGE_DIR/api/auth.php"
-          test -f "$STAGE_DIR/api/platform.php"
-          test -f "$STAGE_DIR/api/db_test.php"
-          test -f "$STAGE_DIR/api/diagnostics.php"
-          test -f "$STAGE_DIR/api/users.php"
-          test -f "$STAGE_DIR/api/upload.php"
-          test -f "$STAGE_DIR/api/redirects.php"
-          test -f "$STAGE_DIR/api/redirect_handler.php"
-          test -f "$STAGE_DIR/api/sitemap.php"
-          test -f "$STAGE_DIR/api/backup.php"
-          test -f "$STAGE_DIR/api/migrate.php"
-          test -f "$STAGE_DIR/api/cron_renewals.php"
           test -f "$STAGE_DIR/api/.htaccess"
           test -f "$STAGE_DIR/uploads/.htaccess"
+          test -d "$STAGE_DIR/assets"
+          test -d "$STAGE_DIR/migrations"
           test ! -d "$STAGE_DIR/public"
-          echo "Staged PHP API files count: $(find "$STAGE_DIR/api" -maxdepth 1 -name '*.php' | wc -l)"
-          grep -qF 'RewriteRule ^(setup|install)\.php$' "$STAGE_DIR/.htaccess"
-          grep -qF 'RewriteRule ^public/api/' "$STAGE_DIR/.htaccess"
 
-          cd "$STAGE_DIR"
-          git init -b production
+          echo "stage_dir=$STAGE_DIR" >> "$GITHUB_OUTPUT"
+          echo "build_version=$BUILD_VERSION" >> "$GITHUB_OUTPUT"
+          echo "short_commit=${GITHUB_SHA::7}" >> "$GITHUB_OUTPUT"
+          echo "Staged $BUILD_VERSION ($PHP_COUNT PHP endpoints, JS=$JS_BUNDLE, CSS=$CSS_BUNDLE)"
+
+      - name: Fast-forward publish to production branch (preserves prior releases)
+        id: publish
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          STAGE_DIR: ${{ steps.stage.outputs.stage_dir }}
+          BUILD_VERSION: ${{ steps.stage.outputs.build_version }}
+          SHORT_COMMIT: ${{ steps.stage.outputs.short_commit }}
+        run: |
+          set -euo pipefail
+          REMOTE_URL="https://x-access-token:${GITHUB_TOKEN}@github.com/${GITHUB_REPOSITORY}.git"
+          PROD_DIR="$(mktemp -d)"
+
+          # Preserve existing production branch history so Hostinger `git pull` always fast-forwards
+          # and previous working releases remain intact for instant rollback.
+          if git ls-remote --exit-code --heads "$REMOTE_URL" production >/dev/null 2>&1; then
+            git clone --depth 20 --branch production "$REMOTE_URL" "$PROD_DIR"
+            cd "$PROD_DIR"
+            PREV_SHA="$(git rev-parse HEAD)"
+            echo "prev_sha=$PREV_SHA" >> "$GITHUB_OUTPUT"
+            echo "Preserving existing production release: $PREV_SHA"
+            # Remove tracked files except .git so removed assets don't linger
+            find . -mindepth 1 -maxdepth 1 ! -name '.git' -exec rm -rf {} +
+          else
+            git init -b production "$PROD_DIR"
+            cd "$PROD_DIR"
+            git remote add origin "$REMOTE_URL"
+            echo "prev_sha=" >> "$GITHUB_OUTPUT"
+            echo "Initializing production branch for the first time"
+          fi
+
+          # Atomically copy ONLY the verified staged build into the branch root
+          cp -a "$STAGE_DIR/." "$PROD_DIR/"
+
           git config user.name "github-actions[bot]"
           git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
           git add -A
           git add -f .htaccess api/.htaccess uploads/.htaccess
-          git commit -m "chore(release): build production from ${GITHUB_SHA::7}"
-          LOCAL_SHA="$(git rev-parse HEAD)"
 
-          REMOTE_URL="https://x-access-token:${GITHUB_TOKEN}@github.com/${GITHUB_REPOSITORY}.git"
-          git remote add origin "$REMOTE_URL"
-          git push --force origin production
+          if git diff --cached --quiet; then
+            echo "No production file changes detected; skipping empty commit."
+            echo "published=false" >> "$GITHUB_OUTPUT"
+            echo "local_sha=$(git rev-parse HEAD)" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+
+          git commit -m "chore(release): ${BUILD_VERSION} from main@${SHORT_COMMIT}"
+          LOCAL_SHA="$(git rev-parse HEAD)"
+          echo "local_sha=$LOCAL_SHA" >> "$GITHUB_OUTPUT"
+
+          # Fast-forward push ONLY (never --force) so Hostinger Git auto-deploy never diverges
+          git push origin production
 
           REMOTE_SHA="$(git ls-remote origin refs/heads/production | awk '{print $1}')"
           if [ "$LOCAL_SHA" != "$REMOTE_SHA" ]; then
-            echo "Production branch push verification failed: expected $LOCAL_SHA, got ${REMOTE_SHA:-EMPTY}" >&2
+            echo "ERROR: Production branch verification failed: expected $LOCAL_SHA, got ${REMOTE_SHA:-EMPTY}" >&2
             exit 1
           fi
-          echo "Verified production branch published at commit $REMOTE_SHA"
+          echo "published=true" >> "$GITHUB_OUTPUT"
+          echo "Verified fast-forward production publish: $REMOTE_SHA"
+
+      - name: Post-deploy live validation (homepage, admin routes, API & manifest)
+        env:
+          BUILD_VERSION: ${{ steps.stage.outputs.build_version }}
+          SHORT_COMMIT: ${{ steps.stage.outputs.short_commit }}
+          PREV_SHA: ${{ steps.publish.outputs.prev_sha }}
+          PUBLISHED: ${{ steps.publish.outputs.published }}
+        run: |
+          set -euo pipefail
+          if [ "$PUBLISHED" != "true" ]; then
+            echo "Skipped live wait (no new commit published)."
+          else
+            echo "Waiting up to 90s for Hostinger auto-deploy to sync commit ${SHORT_COMMIT}..."
+            SYNCED=0
+            for attempt in $(seq 1 9); do
+              MANIFEST="$(curl -fsSL --max-time 10 "${SITE_URL}/deploy-manifest.json?t=$(date +%s)" || true)"
+              if echo "$MANIFEST" | grep -q "\"short_commit\": \"${SHORT_COMMIT}\""; then
+                echo "Hostinger synced live manifest (${BUILD_VERSION}) on attempt ${attempt}."
+                SYNCED=1
+                break
+              fi
+              sleep 10
+            done
+            if [ "$SYNCED" -ne 1 ]; then
+              echo "::warning::Live deploy-manifest.json has not yet updated to ${SHORT_COMMIT}. Ensure Hostinger Git auto-deploy webhook is connected to the production branch."
+            fi
+          fi
+
+          FAIL=0
+          check_spa() {
+            local path="$1"
+            local body status
+            status="$(curl -sS -o /tmp/check_body -w '%{http_code}' --max-time 15 "${SITE_URL}${path}" || echo "000")"
+            body="$(cat /tmp/check_body 2>/dev/null || true)"
+            if [ "$status" != "200" ]; then
+              echo "::error::${SITE_URL}${path} returned HTTP ${status}"
+              FAIL=1
+              return
+            fi
+            if echo "$body" | grep -qE 'main\.tsx|/src/'; then
+              echo "::error::${SITE_URL}${path} is serving raw Vite source (main.tsx or /src/)!"
+              FAIL=1
+              return
+            fi
+            if ! echo "$body" | grep -qE '/assets/[^"'\'']+\.js'; then
+              echo "::error::${SITE_URL}${path} is missing compiled /assets/*.js bundle!"
+              FAIL=1
+              return
+            fi
+            echo "OK [SPA ${status}] ${path}"
+          }
+
+          check_api_json() {
+            local path="$1"
+            local must_contain="$2"
+            local body status
+            status="$(curl -sS -o /tmp/api_body -w '%{http_code}' --max-time 15 "${SITE_URL}${path}" || echo "000")"
+            body="$(cat /tmp/api_body 2>/dev/null || true)"
+            if [ "$status" != "200" ]; then
+              echo "::error::${SITE_URL}${path} returned HTTP ${status}"
+              FAIL=1
+              return
+            fi
+            if ! echo "$body" | node -e 'const fs=require("fs"); JSON.parse(fs.readFileSync(0,"utf8"));' 2>/dev/null; then
+              echo "::error::${SITE_URL}${path} did not return valid JSON!"
+              FAIL=1
+              return
+            fi
+            if [ -n "$must_contain" ] && ! echo "$body" | grep -q "$must_contain"; then
+              echo "::error::${SITE_URL}${path} JSON missing expected field: ${must_contain}"
+              FAIL=1
+              return
+            fi
+            echo "OK [API ${status}] ${path}"
+          }
+
+          check_spa "/"
+          check_spa "/admin"
+          check_spa "/admin/settings"
+          check_api_json "/api/auth.php?action=status" "is_installed"
+          check_api_json "/api/platform.php?scope=public" "initialized"
+          check_api_json "/api/install.php?action=status" "is_installed"
+
+          if [ "$FAIL" -ne 0 ]; then
+            echo "::error::Live post-deploy validation failed. Previous preserved production commit: ${PREV_SHA:-N/A}. To roll back without touching the database, revert production to ${PREV_SHA:-<previous-sha>} and let Hostinger pull."
+            exit 1
+          fi
+          echo "All live homepage, admin route, and PHP API checks passed."
