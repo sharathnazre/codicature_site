@@ -16,6 +16,51 @@
     <link rel="stylesheet" crossorigin href="/assets/index-KZH27yRf.css">
   </head>
   <body class="antialiased selection:bg-[#007AFF]/20 selection:text-[#1D1D1F]">
-    <div id="root"></div>
+    <div id="root">
+      <div id="cc-boot-loader" style="min-height:100vh;display:flex;flex-direction:column;align-items:center;justify-content:center;background:#F5F5F7;font-family:'Manrope',-apple-system,BlinkMacSystemFont,'Segoe UI',sans-serif;color:#1D1D1F;padding:24px;text-align:center;">
+        <div style="font-size:24px;font-weight:800;letter-spacing:-0.03em;margin-bottom:14px;">
+          <span style="color:#123B5D;">codi</span><span style="color:#007AFF;">Cature</span>
+        </div>
+        <div id="cc-boot-spinner" style="width:26px;height:26px;border-radius:9999px;border:2.5px solid rgba(18,59,93,0.14);border-top-color:#007AFF;animation:cc-spin 0.8s linear infinite;"></div>
+        <p id="cc-boot-msg" style="margin-top:14px;font-size:13px;color:#6E6E73;max-width:340px;line-height:1.5;">
+          Loading codiCature…
+        </p>
+        <button id="cc-boot-reload" type="button" onclick="window.location.reload()" style="display:none;margin-top:16px;padding:10px 20px;border:none;border-radius:9999px;background:#123B5D;color:#FFFFFF;font-size:13px;font-weight:600;cursor:pointer;">
+          Reload Page
+        </button>
+      </div>
+      <style>@keyframes cc-spin{to{transform:rotate(360deg)}}</style>
+    </div>
+    <noscript>
+      <div style="min-height:100vh;display:flex;align-items:center;justify-content:center;background:#F5F5F7;font-family:-apple-system,BlinkMacSystemFont,'Segoe UI',sans-serif;color:#1D1D1F;padding:24px;text-align:center;">
+        <div>
+          <h1 style="font-size:20px;font-weight:700;margin-bottom:8px;">JavaScript is required</h1>
+          <p style="font-size:14px;color:#6E6E73;">Please enable JavaScript in your browser to view codiCature.</p>
+        </div>
+      </div>
+    </noscript>
+    <script>
+      (function () {
+        function showBootFallback(msg) {
+          var el = document.getElementById('cc-boot-loader');
+          if (!el) return; // React already mounted
+          var sp = document.getElementById('cc-boot-spinner');
+          var tx = document.getElementById('cc-boot-msg');
+          var bt = document.getElementById('cc-boot-reload');
+          if (sp) sp.style.display = 'none';
+          if (tx) tx.textContent = msg;
+          if (bt) bt.style.display = 'inline-block';
+        }
+        window.addEventListener('error', function (e) {
+          if (e && e.target && e.target !== window && e.target.tagName && e.target.tagName !== 'SCRIPT') {
+            return;
+          }
+          showBootFallback('Unable to finish loading the application. Please reload the page.');
+        }, true);
+        setTimeout(function () {
+          showBootFallback('Taking longer than usual to load. Please check your connection and reload.');
+        }, 12000);
+      })();
+    </script>
   </body>
 </html>
