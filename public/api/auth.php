@@ -15,10 +15,12 @@ try {
     if ($method === 'GET' && $action === 'status') {
         sendJson([
             'ok'                     => false,
+            'status'                 => 'db_unavailable',
             'db_connected'           => false,
             'schema_ready'           => false,
             'is_installed'           => false,
-            'needs_setup'            => true,
+            'locked'                 => false,
+            'needs_setup'            => false,
             'requires_install_token' => (string)($config['install_token'] ?? '') !== '',
             'env'                    => $config['app_env'],
             'timezone'               => $config['timezone'],
@@ -38,10 +40,12 @@ try {
         $hasInstallTable = dbTableExists($pdo, 'system_install_state');
         $count = $hasUsersTable ? (int)$pdo->query('SELECT COUNT(*) FROM users')->fetchColumn() : 0;
         $isInstalled = $count > 0;
+        $isLocked = false;
         if ($hasInstallTable) {
             $lockRow = $pdo->query('SELECT is_installed FROM system_install_state WHERE id = 1')->fetch();
             if ($lockRow && (int)$lockRow['is_installed'] === 1) {
                 $isInstalled = true;
+                $isLocked = true;
             }
         }
         sendJson([
@@ -49,7 +53,8 @@ try {
             'db_connected'           => true,
             'schema_ready'           => $hasUsersTable && $hasWorkspaceTable && $hasInstallTable,
             'is_installed'           => $isInstalled,
-            'needs_setup'            => $count === 0,
+            'locked'                 => $isLocked || $isInstalled,
+            'needs_setup'            => !$isInstalled,
             'requires_install_token' => (string)($config['install_token'] ?? '') !== '',
             'env'                    => $config['app_env'],
             'timezone'               => $config['timezone'],

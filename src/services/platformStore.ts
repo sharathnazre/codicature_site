@@ -694,11 +694,15 @@ export interface DbTestResult {
 
 export interface ApiAuthStatus {
   isLive: boolean;
+  /** Distinct status so HTTP 404/500 or DB outages are never confused with an uninstalled app */
+  state?: 'preview' | 'installed' | 'needs_setup' | 'db_unavailable' | 'api_error';
+  ok?: boolean;
   httpStatus?: number;
   endpoint?: string;
   dbConnected: boolean;
   schemaReady: boolean;
   isInstalled: boolean;
+  locked?: boolean;
   needsSetup: boolean;
   requiresInstallToken: boolean;
   env?: string;
@@ -901,9 +905,12 @@ export async function checkApiAuthStatus(): Promise<ApiAuthStatus> {
   if (info.isPreview) {
     return {
       isLive: false,
+      state: 'preview',
+      ok: true,
       dbConnected: false,
       schemaReady: false,
       isInstalled: false,
+      locked: false,
       needsSetup: false,
       requiresInstallToken: false,
     };
@@ -913,43 +920,70 @@ export async function checkApiAuthStatus(): Promise<ApiAuthStatus> {
     const res = await fetch(`${endpoint}?action=status`, { cache: 'no-store' });
     const contentType = res.headers.get('content-type') || '';
     const data = contentType.includes('application/json') ? await res.json().catch(() => null) : null;
-    if (!res.ok || !data) {
+    if (!res.ok || !isPlainObject(data)) {
+      // HTTP 404 / 500 / non-JSON response MUST NOT be interpreted as "needs setup"
       return {
         isLive: true,
+        state: 'api_error',
+        ok: false,
         httpStatus: res.status,
         endpoint,
         dbConnected: false,
         schemaReady: false,
         isInstalled: false,
-        needsSetup: true,
+        locked: false,
+        needsSetup: false,
         requiresInstallToken: false,
-        error: data?.error || describeHttpFailure(endpoint, res.status),
+        error:
+          (isPlainObject(data) && typeof data.error === 'string' && data.error) ||
+          describeHttpFailure(endpoint, res.status),
       };
     }
+    const dbConnected = Boolean(data.db_connected ?? data.ok);
+    const isInstalled = Boolean(data.is_installed);
+    const locked = Boolean(data.locked ?? isInstalled);
+    const schemaReady = Boolean(data.schema_ready);
+    // Only trust needs_setup when DB is actually reachable AND app is NOT installed/locked
+    const needsSetup = dbConnected && !isInstalled && !locked && Boolean(data.needs_setup);
+    const state: ApiAuthStatus['state'] =
+      isInstalled || locked
+        ? 'installed'
+        : !dbConnected
+          ? 'db_unavailable'
+          : needsSetup
+            ? 'needs_setup'
+            : 'installed';
     return {
       isLive: true,
+      state,
+      ok: Boolean(data.ok),
       httpStatus: res.status,
       endpoint,
-      dbConnected: Boolean(data.db_connected ?? data.ok),
-      schemaReady: Boolean(data.schema_ready),
-      isInstalled: Boolean(data.is_installed),
-      needsSetup: Boolean(data.needs_setup),
+      dbConnected,
+      schemaReady,
+      isInstalled,
+      locked,
+      needsSetup,
       requiresInstallToken: Boolean(data.requires_install_token),
-      env: data.env,
-      timezone: data.timezone,
-      defaultCurrency: data.default_currency,
-      error: data.error,
+      env: typeof data.env === 'string' ? data.env : undefined,
+      timezone: typeof data.timezone === 'string' ? data.timezone : undefined,
+      defaultCurrency: typeof data.default_currency === 'string' ? data.default_currency : undefined,
+      error: typeof data.error === 'string' ? data.error : undefined,
     };
   } catch (err) {
     const detail = err instanceof Error ? err.message : 'Network error';
+    // Network outage MUST NOT be interpreted as "needs setup"
     return {
       isLive: true,
+      state: 'api_error',
+      ok: false,
       httpStatus: 0,
       endpoint,
       dbConnected: false,
       schemaReady: false,
       isInstalled: false,
-      needsSetup: true,
+      locked: false,
+      needsSetup: false,
       requiresInstallToken: false,
       error: `Network error reaching ${endpoint} (${detail}).`,
     };
@@ -1483,7 +1517,11 @@ export async function applyDatabaseUpdates(options?: {
 
 export interface InstallWizardStatus {
   isLive: boolean;
+  /** Distinct status so HTTP 404/500 or network errors never display "One-Time Setup Token Required" */
+  state?: 'preview' | 'installed_locked' | 'uninstalled' | 'api_error';
   ok: boolean;
+  http_status?: number;
+  endpoint?: string;
   is_installed: boolean;
   locked: boolean;
   requires_install_token: boolean;
@@ -1580,10 +1618,11 @@ export async function getInstallWizardStatus(): Promise<InstallWizardStatus> {
   if (info.isPreview) {
     return {
       isLive: false,
+      state: 'preview',
       ok: false,
       is_installed: false,
       locked: false,
-      requires_install_token: true,
+      requires_install_token: false,
       token_configured: false,
       env_file_found: false,
       error: `Preview host detected (${info.host || 'localhost'}). Deploy the production branch to Hostinger to run /install against /api/install.php.`,
@@ -1594,41 +1633,124 @@ export async function getInstallWizardStatus(): Promise<InstallWizardStatus> {
     const res = await fetch(`${endpoint}?action=status`, { cache: 'no-store' });
     const contentType = res.headers.get('content-type') || '';
     const data = contentType.includes('application/json') ? await res.json().catch(() => null) : null;
-    if (!res.ok || !data) {
+    if (!res.ok || !isPlainObject(data)) {
+      // Check if /api/auth.php?action=status confirms the app is already installed & locked
+      let confirmedInstalled = false;
+      try {
+        const authCheck = await checkApiAuthStatus();
+        if (authCheck.isInstalled || authCheck.locked) {
+          confirmedInstalled = true;
+        }
+      } catch {
+        // Ignore secondary probe error and fall back to honest api_error state
+      }
+      if (confirmedInstalled) {
+        return {
+          isLive: true,
+          state: 'installed_locked',
+          ok: true,
+          http_status: res.status,
+          endpoint,
+          is_installed: true,
+          locked: true,
+          requires_install_token: false,
+          token_configured: false,
+          env_file_found: true,
+        };
+      }
+      // API 404 / 500 / non-JSON response MUST NOT be reported as uninstalled or missing INSTALL_TOKEN
       return {
         isLive: true,
+        state: 'api_error',
         ok: false,
+        http_status: res.status,
+        endpoint,
         is_installed: false,
         locked: false,
-        requires_install_token: true,
+        requires_install_token: false,
         token_configured: false,
         env_file_found: false,
-        error: data?.error || describeHttpFailure(endpoint, res.status),
+        error:
+          (isPlainObject(data) && typeof data.error === 'string' && data.error) ||
+          describeHttpFailure(endpoint, res.status),
+      };
+    }
+
+    const isInstalled = Boolean(data.is_installed);
+    const locked = Boolean(data.locked);
+    if (isInstalled && locked) {
+      return {
+        isLive: true,
+        state: 'installed_locked',
+        ok: true,
+        http_status: res.status,
+        endpoint,
+        is_installed: true,
+        locked: true,
+        requires_install_token: false,
+        token_configured: false,
+        env_file_found: true,
+      };
+    }
+    if (isInstalled || locked) {
+      return {
+        isLive: true,
+        state: 'installed_locked',
+        ok: Boolean(data.ok ?? true),
+        http_status: res.status,
+        endpoint,
+        is_installed: isInstalled,
+        locked,
+        requires_install_token: false,
+        token_configured: Boolean(data.token_configured),
+        env_file_found: Boolean(data.env_file_found),
+      };
+    }
+    if (!data.ok) {
+      return {
+        isLive: true,
+        state: 'api_error',
+        ok: false,
+        http_status: res.status,
+        endpoint,
+        is_installed: false,
+        locked: false,
+        requires_install_token: false,
+        token_configured: false,
+        env_file_found: Boolean(data.env_file_found),
+        error: typeof data.error === 'string' ? data.error : 'Installer API returned an unexpected status.',
       };
     }
     return {
       isLive: true,
-      ok: Boolean(data.ok),
-      is_installed: Boolean(data.is_installed),
-      locked: Boolean(data.locked),
+      state: 'uninstalled',
+      ok: true,
+      http_status: res.status,
+      endpoint,
+      is_installed: false,
+      locked: false,
       requires_install_token: Boolean(data.requires_install_token ?? true),
       token_configured: Boolean(data.token_configured),
       env_file_found: Boolean(data.env_file_found),
       env_db_ready: Boolean(data.env_db_ready),
       expected_database_name: typeof data.expected_database_name === 'string' ? data.expected_database_name : undefined,
-      error: data.error,
+      error: typeof data.error === 'string' ? data.error : undefined,
     };
   } catch (err) {
     const detail = err instanceof Error ? err.message : 'Network error';
+    // Network error MUST NOT be interpreted as uninstalled or missing INSTALL_TOKEN
     return {
       isLive: true,
+      state: 'api_error',
       ok: false,
+      http_status: 0,
+      endpoint,
       is_installed: false,
       locked: false,
-      requires_install_token: true,
+      requires_install_token: false,
       token_configured: false,
       env_file_found: false,
-      error: `Network error reaching ${endpoint} (${detail}). Confirm the compiled production branch is deployed.`,
+      error: `Network error reaching ${endpoint} (${detail}). Confirm the compiled production branch and /api/ PHP endpoints are deployed.`,
     };
   }
 }

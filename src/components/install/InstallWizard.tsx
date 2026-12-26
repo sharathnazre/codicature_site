@@ -172,6 +172,13 @@ export function InstallWizard({ onNavigate }: InstallWizardProps) {
     loadStatus();
   }, [loadStatus]);
 
+  // If the application is already installed and permanently locked, route straight to the Admin login page
+  useEffect(() => {
+    if (status?.isLive && status.is_installed && status.locked) {
+      onNavigate('/admin');
+    }
+  }, [status, onNavigate]);
+
   const runRequirementsCheck = useCallback(async (token: string) => {
     setReqLoading(true);
     setReqError('');
@@ -556,7 +563,7 @@ export function InstallWizard({ onNavigate }: InstallWizardProps) {
     );
   }
 
-  if (status && (status.is_installed || status.locked)) {
+  if (status && (status.state === 'installed_locked' || status.is_installed || status.locked)) {
     return renderShell(
       <div className="max-w-xl mx-auto rounded-3xl bg-white border border-[#1D1D1F]/8 p-8 sm:p-10 text-center shadow-sm">
         <div className="w-14 h-14 rounded-2xl bg-[#F0FDF4] text-[#15803D] flex items-center justify-center mx-auto mb-5">
@@ -564,12 +571,11 @@ export function InstallWizard({ onNavigate }: InstallWizardProps) {
         </div>
         <h1 className="text-2xl font-bold tracking-tight text-[#1D1D1F]">Installation Completed &amp; Locked</h1>
         <p className="text-sm text-[#6E6E73] mt-2 leading-relaxed">
-          codiCature is already installed and this setup wizard is permanently disabled to protect your database and
-          business records.
+          codiCature is already installed and locked. Redirecting you to the administrator login page…
         </p>
         <div className="mt-7 flex flex-wrap items-center justify-center gap-3">
           <button type="button" onClick={() => onNavigate('/admin')} className={btnAccentCls}>
-            Go to Admin Console
+            Go to Admin Login
           </button>
           <button type="button" onClick={() => onNavigate('/')} className={btnSecondaryCls}>
             View Public Website
@@ -580,7 +586,49 @@ export function InstallWizard({ onNavigate }: InstallWizardProps) {
     );
   }
 
-  if (status && !status.token_configured) {
+  // API connectivity / HTTP 404 / HTTP 500 error — NEVER treat as uninstalled or missing INSTALL_TOKEN
+  if (status && (status.state === 'api_error' || !status.ok)) {
+    return renderShell(
+      <div className="max-w-2xl mx-auto rounded-3xl bg-white border border-[#1D1D1F]/8 p-8 sm:p-10 shadow-sm">
+        <div className="w-12 h-12 rounded-2xl bg-[#FEF2F2] text-[#DC2626] flex items-center justify-center mb-5">
+          <AlertCircle className="w-6 h-6" />
+        </div>
+        <h1 className="text-2xl font-bold tracking-tight text-[#1D1D1F]">Unable to Verify Installation Status</h1>
+        <p className="text-sm text-[#6E6E73] mt-2 leading-relaxed">
+          The installer status endpoint could not be reached. This does <strong>not</strong> mean your application is
+          uninstalled or missing <code className="font-mono text-xs bg-[#F5F5F7] px-1.5 py-0.5 rounded">INSTALL_TOKEN</code>.
+          Your database and administrator account have not been modified.
+        </p>
+        <div className="mt-5 rounded-2xl bg-[#FEF2F2] border border-[#DC2626]/20 p-4 text-xs text-[#991B1B] space-y-1.5">
+          <div className="font-mono font-bold">
+            {status.http_status ? `HTTP ${status.http_status}` : 'Network Error'} · {status.endpoint || '/api/install.php'}
+          </div>
+          <p>{status.error || 'The server returned an unexpected response while checking installation status.'}</p>
+        </div>
+        <div className="mt-5 rounded-2xl bg-[#F5F5F7] p-4 text-xs text-[#515154] space-y-1">
+          <p className="font-semibold text-[#1D1D1F]">What to check:</p>
+          <p>• Confirm the compiled <code className="font-mono">production</code> branch is deployed with <code className="font-mono">/api/install.php</code> and <code className="font-mono">/api/auth.php</code> at the web root.</p>
+          <p>• If codiCature is already installed, sign in directly via the Admin Console below.</p>
+        </div>
+        <div className="mt-6 flex flex-wrap gap-3">
+          <button type="button" onClick={loadStatus} className={btnPrimaryCls}>
+            <RefreshCw className="w-4 h-4" />
+            Retry Status Check
+          </button>
+          <button type="button" onClick={() => onNavigate('/admin')} className={btnAccentCls}>
+            Go to Admin Login
+          </button>
+          <button type="button" onClick={() => onNavigate('/')} className={btnSecondaryCls}>
+            View Public Website
+          </button>
+        </div>
+      </div>,
+      'API Connectivity Error'
+    );
+  }
+
+  // Strictly reached ONLY when /api/install.php?action=status confirmed ok:true, is_installed:false, locked:false
+  if (status && status.state === 'uninstalled' && !status.token_configured) {
     return renderShell(
       <div className="max-w-2xl mx-auto rounded-3xl bg-white border border-[#1D1D1F]/8 p-8 sm:p-10 shadow-sm">
         <div className="w-12 h-12 rounded-2xl bg-[#FEF3C7] text-[#B45309] flex items-center justify-center mb-5">

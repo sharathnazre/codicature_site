@@ -299,7 +299,8 @@ export function EnterpriseAdmin({
   const refreshAuthStatus = async () => {
     const res = await checkApiAuthStatus();
     setAuthStatus({ checked: true, ...res });
-    if (res.isLive && (!res.dbConnected || !res.schemaReady || res.needsSetup)) {
+    // Only run secondary DB test when auth endpoint itself responded and reported setup needed or DB down
+    if (res.isLive && res.state !== 'api_error' && !res.isInstalled && !res.locked && (!res.dbConnected || res.needsSetup)) {
       setCheckingDb(true);
       try {
         setDbCheck(await testDatabaseConnection());
@@ -510,7 +511,15 @@ export function EnterpriseAdmin({
         </div>
       );
     }
-    if (authStatus.isLive && (!authStatus.dbConnected || !authStatus.schemaReady || authStatus.needsSetup)) {
+    // Only display the Initial Installer when the API explicitly confirmed DB is connected and NOT installed/locked
+    const showInitialInstaller =
+      authStatus.isLive &&
+      authStatus.state === 'needs_setup' &&
+      authStatus.dbConnected &&
+      !authStatus.isInstalled &&
+      !authStatus.locked &&
+      authStatus.needsSetup;
+    if (showInitialInstaller) {
       return (
         <div className="min-h-screen bg-[#F5F5F7] flex items-center justify-center p-4">
           <div className="w-full max-w-lg rounded-3xl bg-white border border-[#1D1D1F]/10 shadow-xl p-8 space-y-6">
@@ -712,6 +721,32 @@ export function EnterpriseAdmin({
             <div className="rounded-xl bg-[#ECFDF5] border border-[#10B981]/25 px-3.5 py-2.5 text-xs text-[#065F46] flex items-center gap-2">
               <CheckCircle2 className="w-4 h-4 shrink-0" />
               <span>{setupDoneMsg}</span>
+            </div>
+          )}
+
+          {authStatus.isLive && (authStatus.state === 'api_error' || authStatus.state === 'db_unavailable') && (
+            <div className="rounded-xl bg-[#FEF2F2] border border-[#DC2626]/20 px-3.5 py-3 text-xs text-[#991B1B] space-y-1.5">
+              <div className="flex items-center justify-between gap-2 font-bold">
+                <span className="flex items-center gap-1.5">
+                  <AlertTriangle className="w-4 h-4 shrink-0" />
+                  {authStatus.state === 'api_error' ? 'API Connection Issue' : 'Database Temporarily Unavailable'}
+                </span>
+                <button
+                  type="button"
+                  onClick={refreshAuthStatus}
+                  className="text-[11px] underline cursor-pointer shrink-0"
+                >
+                  Retry
+                </button>
+              </div>
+              <p>
+                {authStatus.error || 'Unable to verify server status. Your installation and data remain untouched.'}
+              </p>
+              {authStatus.httpStatus !== undefined && authStatus.httpStatus > 0 && authStatus.endpoint && (
+                <p className="font-mono text-[10px] opacity-80">
+                  HTTP {authStatus.httpStatus} · {authStatus.endpoint}
+                </p>
+              )}
             </div>
           )}
 
