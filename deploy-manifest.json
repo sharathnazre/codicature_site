@@ -1,14 +1,14 @@
 {
   "app": "codiCature",
-  "version": "0.0.0-build.12",
-  "commit": "d5eb78a2fdaf3c938f404d040c01a0a9ff34497b",
-  "short_commit": "d5eb78a",
+  "version": "0.0.0-build.13",
+  "commit": "f543a6f63b831dbeb92b03a91eb72d3ddb1c0907",
+  "short_commit": "f543a6f",
   "source_branch": "main",
   "branch": "production",
-  "built_at": "2026-12-26T21:00:43Z",
-  "workflow_run_id": "52007908232",
+  "built_at": "2026-12-26T21:34:27Z",
+  "workflow_run_id": "52011900317",
   "api_base_url": "/api",
-  "js_bundle": "/assets/index-l0UMMgtj.js",
-  "css_bundle": "/assets/index-KZH27yRf.css",
+  "js_bundle": "/assets/index-CmMlRXNm.js",
+  "css_bundle": "/assets/index-CjdNnn81.css",
   "php_endpoints_count": 31
 }
