@@ -143,9 +143,9 @@ export function App() {
       document.title = `Solutions — ${storeState.company.brandName}`;
     } else if (route.pathname === '/technologies') {
       document.title = `Technologies — ${storeState.company.brandName}`;
-    } else if (route.pathname === '/work') {
+    } else if (route.pathname === '/work' || route.pathname === '/portfolio') {
       document.title = `Our Work — ${storeState.company.brandName}`;
-    } else if (route.pathname === '/insights') {
+    } else if (route.pathname === '/insights' || route.pathname === '/blog') {
       document.title = `Insights — ${storeState.company.brandName}`;
     } else if (route.pathname === '/contact') {
       document.title = `Contact — ${storeState.company.brandName}`;
@@ -187,7 +187,7 @@ export function App() {
     if (p === '/technologies') {
       return <TechnologiesPage state={storeState} onNavigate={navigate} />;
     }
-    if (p === '/work') {
+    if (p === '/work' || p === '/portfolio') {
       return <PortfolioPage state={storeState} onNavigate={navigate} />;
     }
     if (p.startsWith('/work/')) {
@@ -197,7 +197,7 @@ export function App() {
         <NotFoundPage onNavigate={navigate} />
       );
     }
-    if (p === '/insights') {
+    if (p === '/insights' || p === '/blog') {
       return <InsightsPage state={storeState} onNavigate={navigate} />;
     }
     if (p.startsWith('/insights/')) {

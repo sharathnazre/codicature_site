@@ -17,7 +17,8 @@ $normalizedPath = strlen($rawPath) > 1 ? rtrim($rawPath, '/') : '/';
 
 // Never expose private admin or installer routes to search engines
 $isPrivateRoute = $normalizedPath === '/admin' || str_starts_with($normalizedPath, '/admin/')
-    || $normalizedPath === '/install' || str_starts_with($normalizedPath, '/install/');
+    || $normalizedPath === '/install' || str_starts_with($normalizedPath, '/install/')
+    || $normalizedPath === '/setup.php' || $normalizedPath === '/install.php';
 if ($isPrivateRoute) {
     header('X-Robots-Tag: noindex, nofollow');
 }

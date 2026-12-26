@@ -30,6 +30,14 @@ RewriteRule ^ - [L]
 # Dynamic XML sitemap served by PHP from MySQL
 RewriteRule ^sitemap\.xml$ /api/sitemap.php [L]
 
+# Legacy transition redirects (only active on compiled production root where /public/ does not exist)
+RewriteCond %{REQUEST_FILENAME} !-f
+RewriteRule ^public/setup\.php$ /setup.php [L,R=301,E=NOINDEX:1]
+RewriteCond %{REQUEST_FILENAME} !-f
+RewriteRule ^public/install\.php$ /install.php [L,R=301,E=NOINDEX:1]
+RewriteCond %{REQUEST_FILENAME} !-f
+RewriteRule ^public/api/(.*)$ /api/$1 [L,R=308]
+
 # Allow standalone PHP fallback installers directly with noindex headers
 RewriteRule ^(setup|install)\.php$ - [L,E=NOINDEX:1]
 

@@ -509,6 +509,11 @@ $dbConnected = is_array($preflight) && !empty($preflight['database_connected']);
       <div class="card">
         <h1>Installation Locked</h1>
         <p class="lead">codiCature is already installed on this server. To protect your database and business records, <code>/setup.php</code> and all other installer endpoints are permanently disabled.</p>
+        <?php if (str_starts_with((string)($_SERVER['SCRIPT_NAME'] ?? ''), '/public/')): ?>
+          <div class="alert alert-warn">
+            <strong>Deployment branch notice:</strong> This page is currently served from <code>/public/setup.php</code> (the raw <code>main</code> source branch). In Hostinger hPanel &rarr; Git, switch the deployment branch to <code>production</code> so <code>/</code>, <code>/admin</code>, <code>/setup.php</code>, and <code>/api/</code> serve from the web root.
+          </div>
+        <?php endif; ?>
         <div class="actions">
           <a class="btn btn-primary" href="/admin">Go to Admin Console (/admin)</a>
           <a class="btn btn-secondary" href="/">View Public Website</a>

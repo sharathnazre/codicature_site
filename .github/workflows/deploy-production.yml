@@ -136,13 +136,20 @@ jobs:
           # Protect private .env and user uploads during Hostinger Git redeploys
           printf '.env\n.env.*\nuploads/*\n!uploads/.htaccess\n' > "$STAGE_DIR/.gitignore"
 
-          # Double-check dotfiles and /api/ root layout before committing
+          # Double-check dotfiles, root assets, installers, migrations, and /api/ layout before committing
           test -f "$STAGE_DIR/index.html"
           test -f "$STAGE_DIR/.htaccess"
+          test -f "$STAGE_DIR/setup.php"
+          test -f "$STAGE_DIR/install.php"
+          test -d "$STAGE_DIR/assets"
+          test -d "$STAGE_DIR/migrations"
           test -f "$STAGE_DIR/api/install.php"
+          test -f "$STAGE_DIR/api/db_test.php"
           test -f "$STAGE_DIR/api/.htaccess"
           test -f "$STAGE_DIR/uploads/.htaccess"
           test ! -d "$STAGE_DIR/public"
+          grep -qF 'RewriteRule ^(setup|install)\.php$' "$STAGE_DIR/.htaccess"
+          grep -qF 'RewriteRule ^public/api/' "$STAGE_DIR/.htaccess"
 
           cd "$STAGE_DIR"
           git init -b production
