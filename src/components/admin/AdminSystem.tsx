@@ -728,6 +728,8 @@ export function HostingerSetupPanel() {
   const [notice, setNotice] = useState<{ type: 'success' | 'error'; text: string } | null>(null);
   const [dbTest, setDbTest] = useState<DbTestResult | null>(null);
   const [testingDb, setTestingDb] = useState(false);
+  const [diagToken, setDiagToken] = useState('');
+  const [lastConnectedAt, setLastConnectedAt] = useState<string | null>(null);
   const [diag, setDiag] = useState<AdminDiagnosticsResult | null>(null);
   const [loadingDiag, setLoadingDiag] = useState(false);
   const [diagError, setDiagError] = useState('');
@@ -735,10 +737,20 @@ export function HostingerSetupPanel() {
   const [testingSmtp, setTestingSmtp] = useState(false);
   const [smtpResult, setSmtpResult] = useState<{ ok: boolean; stage: string; transport: string; error: string } | null>(null);
 
+  useEffect(() => {
+    return () => {
+      setDiagToken('');
+    };
+  }, []);
+
   const runDbTest = async () => {
     setTestingDb(true);
     try {
-      setDbTest(await testDatabaseConnection());
+      const res = await testDatabaseConnection(diagToken.trim() || undefined);
+      setDbTest(res);
+      if (res.ok && (res.database?.connected || res.database_connected)) {
+        setLastConnectedAt(res.last_connected_at || res.checked_at || new Date().toISOString());
+      }
     } catch {
       setDbTest({ ok: false, error: 'Database connectivity check failed.' });
     } finally {
@@ -834,7 +846,7 @@ export function HostingerSetupPanel() {
               <Database className="w-4 h-4 text-[#007AFF]" /> MySQL Database Connection Test
             </h3>
             <p className="text-xs text-[#6E6E73] mt-0.5">
-              Validates server-side MySQL connectivity, PHP extensions, charset, timezone, and table readiness without revealing credentials.
+              Runs read-only checks (SELECT 1, version, charset, timezone, tables, privileges) without modifying data or revealing credentials.
             </p>
           </div>
           <button type="button" disabled={testingDb} onClick={runDbTest} className={btnPrimaryCls}>
@@ -843,108 +855,232 @@ export function HostingerSetupPanel() {
           </button>
         </div>
 
-        {dbTest && (
-          <div className={`rounded-2xl border p-4 space-y-3 text-xs ${
-            dbTest.ok && dbTest.database?.connected && dbTest.database.schema_ready && dbTest.database.privileges_ok !== false
-              ? 'bg-[#ECFDF5] border-[#10B981]/25 text-[#065F46]'
-              : dbTest.ok && dbTest.database?.connected
-                ? 'bg-[#FFFBEB] border-[#F59E0B]/30 text-[#92400E]'
-                : 'bg-[#FEF2F2] border-[#DC2626]/20 text-[#991B1B]'
-          }`}>
-            <div className="flex flex-wrap items-center justify-between gap-2">
-              <div className="flex items-center gap-2 font-bold text-sm">
-                {dbTest.ok && dbTest.database?.connected && dbTest.database.schema_ready && dbTest.database.privileges_ok !== false ? (
-                  <CheckCircle2 className="w-4 h-4 shrink-0" />
-                ) : (
-                  <AlertTriangle className="w-4 h-4 shrink-0" />
-                )}
-                <span>
-                  {dbTest.database?.message || dbTest.error || 'Connection not verified.'}
-                </span>
-              </div>
-              {dbTest.endpoint && (
-                <span className="font-mono text-[10px] opacity-80">
-                  {dbTest.http_status ? `HTTP ${dbTest.http_status}` : 'Network Error'} · {dbTest.endpoint}
-                </span>
-              )}
-            </div>
+        <div className="flex flex-wrap items-end gap-3 pt-1">
+          <div className="flex-1 min-w-[220px]">
+            <label htmlFor="diag-install-token" className="block text-[11px] font-semibold text-[#6E6E73] mb-1">
+              Optional Install Token (pre-install detailed diagnostics only, never saved)
+            </label>
+            <input
+              id="diag-install-token"
+              type="password"
+              autoComplete="off"
+              value={diagToken}
+              onChange={(e) => setDiagToken(e.target.value)}
+              placeholder="Leave blank when signed in as Admin"
+              className={`${inputCls} text-xs py-2`}
+            />
+          </div>
+          {diagToken && (
+            <button
+              type="button"
+              onClick={() => setDiagToken('')}
+              className={`${btnSecondaryCls} text-xs py-2`}
+            >
+              Clear
+            </button>
+          )}
+        </div>
 
-            {dbTest.database?.connected && (
-              <div className="grid grid-cols-2 sm:grid-cols-5 gap-3 pt-2 border-t border-current/15 font-mono text-[11px]">
-                <div><span className="opacity-70 block">MySQL Version</span>{dbTest.database.server_version || '—'}</div>
-                <div><span className="opacity-70 block">Charset / TZ</span>{dbTest.database.charset} · {dbTest.database.session_tz}</div>
-                <div><span className="opacity-70 block">Currency</span>{dbTest.default_currency || 'INR'}</div>
+        {dbTest && (() => {
+          const connected = Boolean(dbTest.database?.connected ?? dbTest.database_connected);
+          const db = dbTest.database;
+          const readinessRaw = String(db?.readiness_state || dbTest.readiness_state || (connected ? 'unknown' : 'unreachable'));
+          const readinessLabels: Record<string, string> = {
+            empty: 'Empty Database',
+            initialized: 'Initialized',
+            awaiting_migrations: 'Awaiting Migrations',
+            missing_tables: 'Missing Tables',
+            partially_initialized: 'Partially Initialized',
+            unrelated_non_empty: 'Unrelated Non-Empty',
+            unreachable: 'Unreachable',
+            error: 'Error',
+          };
+          const readinessLabel = readinessLabels[readinessRaw] || readinessRaw;
+          const missingTables = db?.missing_tables || dbTest.missing_tables || [];
+          const missingCount = db?.missing_tables_count ?? missingTables.length;
+          const totalTables = db?.tables_count ?? dbTest.total_tables;
+          const mysqlVersion = db?.server_version ?? dbTest.mysql_version;
+          const charset = db?.charset ?? dbTest.charset;
+          const responseMs = db?.connection_time_ms ?? dbTest.connection_time_ms;
+          const dbName = db?.database_name ?? dbTest.database_name;
+          const privilegesOk = db?.privileges_ok ?? dbTest.privileges_verified;
+          const installRequired = Boolean(db?.installation_required ?? dbTest.installation_required);
+          const missingEnvKeys = dbTest.requirements?.missing_env_keys || [];
+          const pendingMigrations = db?.pending_migrations_count ?? 0;
+          const lastTs = dbTest.last_connected_at || lastConnectedAt;
+          const allHealthy = dbTest.ok && connected && Boolean(db?.schema_ready) && privilegesOk !== false && !installRequired;
+
+          return (
+            <div className={`rounded-2xl border p-4 space-y-3 text-xs ${
+              allHealthy
+                ? 'bg-[#ECFDF5] border-[#10B981]/25 text-[#065F46]'
+                : dbTest.ok && connected
+                  ? 'bg-[#FFFBEB] border-[#F59E0B]/30 text-[#92400E]'
+                  : 'bg-[#FEF2F2] border-[#DC2626]/20 text-[#991B1B]'
+            }`}>
+              <div className="flex flex-wrap items-center justify-between gap-2">
+                <div className="flex items-center gap-2 font-bold text-sm">
+                  {allHealthy ? (
+                    <CheckCircle2 className="w-4 h-4 shrink-0" />
+                  ) : (
+                    <AlertTriangle className="w-4 h-4 shrink-0" />
+                  )}
+                  <span>
+                    {db?.message || dbTest.error || 'Connection not verified.'}
+                  </span>
+                </div>
+                {dbTest.endpoint && (
+                  <span className="font-mono text-[10px] opacity-80">
+                    {dbTest.http_status ? `HTTP ${dbTest.http_status}` : 'Network Error'} · {dbTest.endpoint}
+                  </span>
+                )}
+              </div>
+
+              {db?.error_code && (
+                <div className="font-mono text-[11px] bg-white/60 border border-current/15 rounded-lg px-2.5 py-1.5 inline-flex items-center gap-2">
+                  <span className="opacity-70">Error Code:</span>
+                  <span className="font-bold">{db.error_code}</span>
+                </div>
+              )}
+
+              {dbTest.auth_required_for_details && (
+                <div className="rounded-lg bg-white/60 border border-current/15 px-3 py-2 text-[11px] flex items-center gap-2">
+                  <Lock className="w-3.5 h-3.5 shrink-0" />
+                  <span>
+                    Limited public summary returned. Sign in as Admin or supply a valid Install Token above to view database name, MySQL version, missing tables, and missing .env keys.
+                  </span>
+                </div>
+              )}
+
+              <div className="grid grid-cols-2 sm:grid-cols-3 lg:grid-cols-4 gap-3 pt-2 border-t border-current/15 font-mono text-[11px]">
                 <div>
-                  <span className="opacity-70 block">Tables Present</span>
-                  {dbTest.database.tables_count}
-                  {dbTest.database.required_tables_count ? ` / ${dbTest.database.required_tables_count} req.` : ''}
+                  <span className="opacity-70 block">Connection (SELECT 1)</span>
+                  {connected ? (db?.select_1_ok === false ? 'Connected (SELECT 1 failed)' : 'Verified') : 'Failed'}
+                </div>
+                <div>
+                  <span className="opacity-70 block">DB Auth Status</span>
+                  {db?.auth_status || (connected ? 'authenticated' : 'unavailable')}
+                </div>
+                <div>
+                  <span className="opacity-70 block">Database Name</span>
+                  {dbName || (dbTest.auth_required_for_details ? 'Restricted' : '—')}
+                </div>
+                <div>
+                  <span className="opacity-70 block">MySQL Version</span>
+                  {mysqlVersion || (dbTest.auth_required_for_details ? 'Restricted' : '—')}
+                </div>
+                <div>
+                  <span className="opacity-70 block">Connection Mode</span>
+                  {db?.connection_mode === 'unix_socket' ? 'Unix Socket' : db?.connection_mode === 'tcp' ? 'TCP' : '—'}
+                </div>
+                <div>
+                  <span className="opacity-70 block">Response Time</span>
+                  {typeof responseMs === 'number' ? `${responseMs} ms` : '—'}
+                </div>
+                <div>
+                  <span className="opacity-70 block">Charset / TZ</span>
+                  {charset || '—'}{db?.session_tz ? ` · ${db.session_tz}` : ''}
+                </div>
+                <div>
+                  <span className="opacity-70 block">Total Tables</span>
+                  {typeof totalTables === 'number'
+                    ? `${totalTables}${db?.required_tables_count ? ` / ${db.required_tables_count} req.` : ''}`
+                    : '—'}
+                </div>
+                <div>
+                  <span className="opacity-70 block">Readiness State</span>
+                  {readinessLabel}
+                </div>
+                <div>
+                  <span className="opacity-70 block">Migrations</span>
+                  {db?.schema_version
+                    ? `${db.schema_version}${pendingMigrations > 0 ? ` (${pendingMigrations} pending)` : ' (current)'}`
+                    : pendingMigrations > 0
+                      ? `${pendingMigrations} pending`
+                      : connected && !dbTest.auth_required_for_details
+                        ? 'Not initialized'
+                        : '—'}
                 </div>
                 <div>
                   <span className="opacity-70 block">Privileges</span>
-                  {dbTest.database.privileges_ok === true
+                  {privilegesOk === true
                     ? 'Verified'
-                    : dbTest.database.privileges_ok === false
-                      ? `Missing (${dbTest.database.missing_grants?.length || 0})`
+                    : privilegesOk === false
+                      ? `Missing (${db?.missing_grants?.length || 0})`
                       : 'Unchecked'}
                 </div>
-              </div>
-            )}
-
-            {dbTest.database?.connected && (dbTest.database.missing_tables_count || 0) > 0 && (
-              <div className="pt-2 border-t border-current/15 space-y-2">
-                <div className="font-semibold">
-                  Missing {dbTest.database.missing_tables_count} required table(s)
-                  {dbTest.database.missing_tables?.length
-                    ? `: ${dbTest.database.missing_tables.slice(0, 12).join(', ')}${dbTest.database.missing_tables.length > 12 ? ` (+${dbTest.database.missing_tables.length - 12} more)` : ''}`
-                    : '.'}
+                <div>
+                  <span className="opacity-70 block">Last Connected</span>
+                  {lastTs ? new Date(lastTs).toLocaleTimeString('en-IN', { hour12: false }) : '—'}
                 </div>
-                {dbTest.database.auto_install_ready && (
+              </div>
+
+              {connected && missingCount > 0 && (
+                <div className="pt-2 border-t border-current/15 space-y-2">
+                  <div className="font-semibold">
+                    Missing {missingCount} required table(s)
+                    {missingTables.length
+                      ? `: ${missingTables.slice(0, 12).join(', ')}${missingTables.length > 12 ? ` (+${missingTables.length - 12} more)` : ''}`
+                      : '.'}
+                  </div>
+                </div>
+              )}
+
+              {connected && (db?.auto_install_ready || installRequired) && (
+                <div className="pt-1">
                   <a
                     href="/install"
                     className="inline-flex items-center gap-1.5 rounded-full bg-[#123B5D] text-white px-3.5 py-1.5 text-xs font-semibold hover:bg-[#0D2B45] transition"
                   >
                     Open Authorized Auto-Install Wizard (/install)
                   </a>
-                )}
-              </div>
-            )}
+                </div>
+              )}
 
-            {dbTest.database?.privileges_ok === false && dbTest.database.missing_grants?.length ? (
-              <div className="pt-2 border-t border-current/15 font-mono text-[11px]">
-                Missing grants: {dbTest.database.missing_grants.join(', ')}
-              </div>
-            ) : null}
+              {missingEnvKeys.length > 0 && (
+                <div className="pt-2 border-t border-current/15 font-mono text-[11px]">
+                  Missing .env keys: {missingEnvKeys.join(', ')}
+                </div>
+              )}
 
-            {dbTest.requirements && (
-              <div className="flex flex-wrap gap-2 pt-2 border-t border-current/15 text-[11px]">
-                {[
-                  ['PHP ' + dbTest.requirements.php_version, dbTest.requirements.php_version_ok],
-                  ['PDO MySQL', dbTest.requirements.ext_pdo_mysql],
-                  ['mbstring', dbTest.requirements.ext_mbstring],
-                  ['openssl', dbTest.requirements.ext_openssl],
-                  ['fileinfo', dbTest.requirements.ext_fileinfo],
-                  ['uploads writable', dbTest.requirements.uploads_writable],
-                  ['.env DB keys', dbTest.requirements.env_configured],
-                  [
-                    dbTest.requirements.env_file_found
-                      ? `.env (${dbTest.requirements.env_file_location || 'found'})`
-                      : '.env missing',
-                    Boolean(dbTest.requirements.env_file_found),
-                  ],
-                ].map(([label, ok]) => (
-                  <span
-                    key={String(label)}
-                    className={`rounded-full px-2.5 py-0.5 font-semibold border ${
-                      ok ? 'bg-white/70 border-[#10B981]/30 text-[#065F46]' : 'bg-white/70 border-[#DC2626]/30 text-[#991B1B]'
-                    }`}
-                  >
-                    {ok ? '✓' : '✕'} {label}
-                  </span>
-                ))}
-              </div>
-            )}
-          </div>
-        )}
+              {privilegesOk === false && db?.missing_grants?.length ? (
+                <div className="pt-2 border-t border-current/15 font-mono text-[11px]">
+                  Missing grants: {db.missing_grants.join(', ')}
+                </div>
+              ) : null}
+
+              {dbTest.requirements && (
+                <div className="flex flex-wrap gap-2 pt-2 border-t border-current/15 text-[11px]">
+                  {[
+                    ['PHP ' + dbTest.requirements.php_version, dbTest.requirements.php_version_ok],
+                    ['PDO', dbTest.requirements.ext_pdo],
+                    ['PDO MySQL', dbTest.requirements.ext_pdo_mysql],
+                    ['mbstring', dbTest.requirements.ext_mbstring],
+                    ['openssl', dbTest.requirements.ext_openssl],
+                    ['fileinfo', dbTest.requirements.ext_fileinfo],
+                    ['uploads writable', dbTest.requirements.uploads_writable],
+                    ['.env DB keys', dbTest.requirements.env_configured],
+                    [
+                      dbTest.requirements.env_file_found
+                        ? `.env (${dbTest.requirements.env_file_location || 'found'})`
+                        : '.env missing',
+                      Boolean(dbTest.requirements.env_file_found),
+                    ],
+                  ].map(([label, ok]) => (
+                    <span
+                      key={String(label)}
+                      className={`rounded-full px-2.5 py-0.5 font-semibold border ${
+                        ok ? 'bg-white/70 border-[#10B981]/30 text-[#065F46]' : 'bg-white/70 border-[#DC2626]/30 text-[#991B1B]'
+                      }`}
+                    >
+                      {ok ? '✓' : '✕'} {label}
+                    </span>
+                  ))}
+                </div>
+              )}
+            </div>
+          );
+        })()}
       </div>
 
       {/* Protected Configuration Diagnostics & Live SMTP Test (Masked Values Only) */}

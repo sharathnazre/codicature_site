@@ -405,6 +405,29 @@ export function canAccessModule(user: EnterpriseUser | null, moduleKey: ModuleKe
 
 export interface DbTestResult {
   ok: boolean;
+  database_connected?: boolean;
+  database_name?: string | null;
+  engine?: string;
+  php_version?: string;
+  mysql_version?: string | null;
+  pdo_mysql_enabled?: boolean;
+  charset?: string | null;
+  connection_time_ms?: number | null;
+  total_tables?: number | null;
+  missing_tables?: string[];
+  privileges_verified?: boolean | null;
+  installation_required?: boolean | null;
+  readiness_state?:
+    | 'empty'
+    | 'initialized'
+    | 'awaiting_migrations'
+    | 'missing_tables'
+    | 'partially_initialized'
+    | 'unrelated_non_empty'
+    | 'unreachable'
+    | 'error';
+  auth_required_for_details?: boolean;
+  last_connected_at?: string | null;
   http_status?: number;
   endpoint?: string;
   is_preview?: boolean;
@@ -427,17 +450,23 @@ export interface DbTestResult {
     env_file_location?: string;
     token_configured?: boolean;
     schema_file_exists: boolean;
+    missing_env_keys?: string[];
   };
   database?: {
     connected: boolean;
     status?: string;
+    readiness_state?: string;
+    auth_status?: string;
     select_1_ok?: boolean;
     connection_mode?: 'tcp' | 'unix_socket' | null;
+    connection_time_ms?: number | null;
     engine?: string;
+    database_name?: string | null;
     auth_method?: string;
     error_code: string | null;
     message: string;
     server_version: string | null;
+    server_time?: string | null;
     charset: string | null;
     session_tz: string | null;
     tables_count: number;
@@ -451,6 +480,7 @@ export interface DbTestResult {
     privileges_ok?: boolean | null;
     missing_grants?: string[];
     is_installed: boolean;
+    installation_required?: boolean;
     users_count: number;
     workspace_ready: boolean;
     auto_install_ready?: boolean;

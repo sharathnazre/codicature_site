@@ -232,7 +232,10 @@ function classifyDatabaseError(Throwable $e): array
     if (str_contains($msg, 'unsupported db_engine')) {
         return ['code' => 'unsupported_engine', 'status' => 'config_error', 'message' => 'DB_ENGINE must be set to mysql.'];
     }
-    if (str_contains($msg, 'not configured') || str_contains($msg, 'socket is unavailable')) {
+    if (str_contains($msg, 'socket is unavailable')) {
+        return ['code' => 'socket_error', 'status' => 'socket_error', 'message' => 'Configured DB_SOCKET path does not exist or is unreadable. Clear DB_SOCKET to use TCP or verify the Hostinger socket path.'];
+    }
+    if (str_contains($msg, 'not configured')) {
         return ['code' => 'env_missing', 'status' => 'env_missing', 'message' => 'Database environment variables (DB_HOST, DB_NAME, DB_USER) are missing or incomplete in server .env.'];
     }
     if ($driverCode === 1045 || $sqlState === '28000' || str_contains($msg, 'access denied for user')) {
@@ -244,14 +247,18 @@ function classifyDatabaseError(Throwable $e): array
     if ($driverCode === 1049 || str_contains($msg, 'unknown database')) {
         return ['code' => 'database_missing', 'status' => 'connection_failed', 'message' => 'Configured MySQL database does not exist. Verify DB_NAME in your private .env file.'];
     }
+    if (str_contains($msg, 'no such file or directory') && ($driverCode === 2002 || str_contains($msg, 'unix_socket'))) {
+        return ['code' => 'socket_error', 'status' => 'socket_error', 'message' => 'MySQL Unix socket file was not found. Use DB_HOST=localhost or DB_HOST=srv1493.hstgr.io with TCP port 3306.'];
+    }
+    if ($driverCode === 2006 || str_contains($msg, 'timed out') || str_contains($msg, 'timeout')) {
+        return ['code' => 'connection_timeout', 'status' => 'connection_timeout', 'message' => 'MySQL connection timed out. Confirm Hostinger allows connections to the configured DB_HOST and DB_PORT.'];
+    }
     if (
-        in_array($driverCode, [2002, 2003, 2005, 2006], true) ||
+        in_array($driverCode, [2002, 2003, 2005], true) ||
         str_contains($msg, 'getaddrinfo') ||
-        str_contains($msg, 'connection refused') ||
-        str_contains($msg, 'no such file or directory') ||
-        str_contains($msg, 'timed out')
+        str_contains($msg, 'connection refused')
     ) {
-        return ['code' => 'host_unreachable', 'status' => 'connection_failed', 'message' => 'Unable to reach the MySQL host/socket. Confirm DB_HOST (localhost or srv1493.hstgr.io) and DB_PORT in your private .env file.'];
+        return ['code' => 'host_unreachable', 'status' => 'host_unreachable', 'message' => 'Unable to reach the configured MySQL hostname/port. Confirm DB_HOST (localhost or srv1493.hstgr.io) and DB_PORT (3306) in your private .env file.'];
     }
     return ['code' => 'connection_error', 'status' => 'connection_failed', 'message' => 'Unable to establish a MySQL connection. Check Hostinger PHP error logs.'];
 }

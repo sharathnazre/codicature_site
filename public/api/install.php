@@ -33,7 +33,7 @@ require_once __DIR__ . '/migration_runner.php';
 
 $method = $_SERVER['REQUEST_METHOD'] ?? 'GET';
 $action = $_GET['action'] ?? 'status';
-$config = require __DIR__ . '/config.php';
+$config = getAppConfig();
 
 /**
  * Check whether installation is permanently locked via existing DB credentials (if configured).
