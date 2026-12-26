@@ -4,26 +4,90 @@ declare(strict_types=1);
 /**
  * Pure PHP .env & Runtime Environment Loader (zero Composer/Node dependency).
  * Compatible with Hostinger Business shared hosting (Apache/LiteSpeed + PHP 8.1/8.2+)
- * and containerized environments (Google AI Studio / Cloud Run / CLI).
+ * and containerized environments (CLI / cloud).
+ *
+ * Hostinger document-root resolution:
+ *   - Compiled production deploy:  <home>/public_html/api/env.php        -> public_root = <home>/public_html
+ *   - Raw source repo deploy:      <home>/public_html/public/api/env.php -> public_root = <home>/public_html
+ *   - Always keeps private .env, backups, and private docs OUTSIDE the real public_html directory.
  *
  * Resolution order for envValue($key, $default):
  *   1. $_ENV[$key]    (non-empty string)
  *   2. $_SERVER[$key] (non-empty string — Apache/LiteSpeed FastCGI SetEnv/PassEnv)
  *   3. getenv($key)   (non-empty string — OS / container environment)
  *   4. Default value  (only when unset or empty in all sources)
- *
- * .env file search order (first readable file wins; NEVER overwrites real OS env vars):
- *   1. dirname(__DIR__, 2) . '/.env'  (outside public_html — RECOMMENDED for Hostinger)
- *   2. dirname(__DIR__) . '/.env'     (inside public_html — blocked by .htaccess)
- *   3. __DIR__ . '/.env'              (inside /api/ — blocked by /api/.htaccess)
  */
+
+/**
+ * Resolve the real web-accessible document root (public_html) and its private parent directory.
+ * Works identically when served from /api/ or /public/api/ on Hostinger.
+ *
+ * @return array{api_dir:string, public_root:string, private_root:string, is_nested_public:bool}
+ */
+function resolveHostingRoots(): array
+{
+    static $roots = null;
+    if (is_array($roots)) {
+        return $roots;
+    }
+
+    $apiDir = realpath(__DIR__) ?: __DIR__;
+    $normApi = rtrim(str_replace('\\', '/', $apiDir), '/');
+    $isNestedPublic = str_ends_with($normApi, '/public/api');
+
+    // Candidate derived from script location
+    $derivedPublic = $isNestedPublic ? dirname($apiDir, 2) : dirname($apiDir);
+    $realDerivedPublic = realpath($derivedPublic) ?: $derivedPublic;
+
+    // Cross-check Apache/LiteSpeed DOCUMENT_ROOT when it clearly encloses this script
+    $docRootRaw = isset($_SERVER['DOCUMENT_ROOT']) ? trim((string)$_SERVER['DOCUMENT_ROOT']) : '';
+    $realDocRoot = ($docRootRaw !== '' && is_dir($docRootRaw)) ? (realpath($docRootRaw) ?: $docRootRaw) : '';
+    $normDocRoot = $realDocRoot !== '' ? rtrim(str_replace('\\', '/', $realDocRoot), '/') . '/' : '';
+    $normApiPrefix = $normApi . '/';
+
+    if ($realDocRoot !== '' && str_starts_with($normApiPrefix, $normDocRoot)) {
+        $publicRoot = rtrim($realDocRoot, '/\\');
+    } else {
+        $publicRoot = rtrim($realDerivedPublic, '/\\');
+    }
+
+    $privateRoot = rtrim(dirname($publicRoot), '/\\');
+
+    $roots = [
+        'api_dir'          => $apiDir,
+        'public_root'      => $publicRoot,
+        'private_root'     => $privateRoot,
+        'is_nested_public' => $isNestedPublic,
+    ];
+    return $roots;
+}
+
+/**
+ * Verify that a given filesystem path is strictly outside the real public_html directory.
+ */
+function isPathOutsidePublicRoot(string $path): bool
+{
+    $trimmed = trim($path);
+    if ($trimmed === '') {
+        return false;
+    }
+    $isAbs = str_starts_with($trimmed, '/') || preg_match('/^[A-Za-z]:[\\\\\/]/', $trimmed) === 1;
+    if (!$isAbs) {
+        return false;
+    }
+    $roots = resolveHostingRoots();
+    $normPub = rtrim(str_replace('\\', '/', realpath($roots['public_root']) ?: $roots['public_root']), '/') . '/';
+    $target = realpath($trimmed) ?: $trimmed;
+    $normTarget = rtrim(str_replace('\\', '/', $target), '/') . '/';
+    return !str_starts_with($normTarget, $normPub);
+}
 
 function &envLoaderMeta(): array
 {
     static $meta = [
         'loaded'         => false,
         'file_found'     => false,
-        'file_location'  => 'none', // outside_public_html | public_html | api | none
+        'file_location'  => 'none', // outside_public_html | public_html | nested_public | api | none
         'file_path'      => '',
         'keys_from_file' => [],
     ];
@@ -38,14 +102,18 @@ function loadEnvFile(): void
     }
     $meta['loaded'] = true;
 
+    $roots = resolveHostingRoots();
     $candidates = [
-        'outside_public_html' => dirname(__DIR__, 2) . '/.env',
-        'public_html'         => dirname(__DIR__) . '/.env',
-        'api'                 => __DIR__ . '/.env',
+        'outside_public_html' => $roots['private_root'] . '/.env',
+        'public_html'         => $roots['public_root'] . '/.env',
     ];
+    if ($roots['is_nested_public']) {
+        $candidates['nested_public'] = dirname($roots['api_dir']) . '/.env';
+    }
+    $candidates['api'] = $roots['api_dir'] . '/.env';
 
     foreach ($candidates as $locationLabel => $path) {
-        if (!is_file($path) || !is_readable($path)) {
+        if (!@is_file($path) || !@is_readable($path)) {
             continue;
         }
         $lines = @file($path, FILE_IGNORE_NEW_LINES | FILE_SKIP_EMPTY_LINES);
@@ -163,7 +231,7 @@ function formatEnvValue(string $value): string
 }
 
 /**
- * Atomically write a private .env file strictly outside public_html (chmod 0600).
+ * Atomically write a private .env file strictly outside the real public_html (chmod 0600).
  * Never echoes secrets or raw paths in HTTP responses.
  *
  * @param array<string,string> $pairs
@@ -171,11 +239,14 @@ function formatEnvValue(string $value): string
  */
 function writePrivateEnvFile(array $pairs, string $targetPath = ''): array
 {
-    $publicRoot = realpath(dirname(__DIR__)) ?: dirname(__DIR__);
-    $resolvedTarget = $targetPath !== '' ? $targetPath : (dirname(__DIR__, 2) . '/.env');
+    $roots = resolveHostingRoots();
+    $resolvedTarget = $targetPath !== '' ? $targetPath : ($roots['private_root'] . '/.env');
     $targetDir = dirname($resolvedTarget);
 
-    $realPub = rtrim(str_replace('\\', '/', $publicRoot), '/') . '/';
+    if (!isPathOutsidePublicRoot($targetDir)) {
+        return ['ok' => false, 'location' => 'blocked_inside_public_html', 'error' => 'Refusing to write .env inside public_html.'];
+    }
+
     $realDir = realpath($targetDir);
     if ($realDir === false) {
         @mkdir($targetDir, 0750, true);
@@ -184,8 +255,7 @@ function writePrivateEnvFile(array $pairs, string $targetPath = ''): array
     if ($realDir === false) {
         return ['ok' => false, 'location' => 'none', 'error' => 'Private parent directory is not available for .env creation.'];
     }
-    $normDir = rtrim(str_replace('\\', '/', $realDir), '/') . '/';
-    if (str_starts_with($normDir, $realPub)) {
+    if (!isPathOutsidePublicRoot($realDir)) {
         return ['ok' => false, 'location' => 'blocked_inside_public_html', 'error' => 'Refusing to write .env inside public_html.'];
     }
 

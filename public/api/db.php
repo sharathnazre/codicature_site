@@ -1,42 +1,56 @@
 <?php
 declare(strict_types=1);
 
-require_once __DIR__ . '/env.php';
+/**
+ * Centralized PDO MySQL Connection Helper (/api/db.php)
+ * Reads configuration exclusively from config.php (never hardcoded credentials).
+ * Supports both TCP and Unix socket connections, verifies PDO/pdo_mysql availability,
+ * and never leaks credentials or raw DSNs in exceptions or HTTP responses.
+ */
 
 /**
- * Create and cache a secure PDO MySQL connection using server-side .env values only.
- * Supports both Hostinger local MySQL (localhost / optional DB_SOCKET) and remote TCP hosts.
- * Never logs or exposes credentials in exceptions or HTTP responses.
+ * Load centralized configuration once per request.
  */
-function getDb(): PDO
+function getAppConfig(): array
 {
-    static $pdo = null;
-    if ($pdo instanceof PDO) {
-        return $pdo;
+    static $config = null;
+    if (!is_array($config)) {
+        $config = require __DIR__ . '/config.php';
+    }
+    return $config;
+}
+
+/**
+ * Create a consistent PDO connection from a normalized DB config array.
+ * Supports both Unix socket and TCP host/port connections.
+ *
+ * @param array{engine?:string, host?:string, port?:int, socket?:string, name?:string, user?:string, pass?:string, charset?:string} $db
+ * @return array{pdo:PDO, mode:string}
+ */
+function createPdoConnection(array $db): array
+{
+    if (!extension_loaded('pdo')) {
+        throw new RuntimeException('Required PHP extension missing: pdo.');
+    }
+    if (!extension_loaded('pdo_mysql')) {
+        throw new RuntimeException('Required PHP extension missing: pdo_mysql.');
     }
 
-    $config = require __DIR__ . '/config.php';
-    $db = $config['db'];
     $engine = strtolower((string)($db['engine'] ?? 'mysql'));
     if (!in_array($engine, ['mysql', 'mariadb'], true)) {
         throw new RuntimeException('Unsupported DB_ENGINE configured. Expected mysql.');
     }
 
-    if ($db['host'] === '' || $db['name'] === '' || $db['user'] === '') {
-        throw new RuntimeException('Database environment variables (DB_HOST, DB_NAME, DB_USER) are not configured.');
-    }
-
-    $tz = $config['timezone'] ?? 'Asia/Kolkata';
-    @date_default_timezone_set($tz);
-
-    $charset = preg_replace('/[^a-zA-Z0-9_]/', '', (string)($db['charset'] ?? 'utf8mb4')) ?: 'utf8mb4';
+    $host = trim((string)($db['host'] ?? ''));
     $port = max(1, min(65535, (int)($db['port'] ?? 3306)));
-    $socket = trim(envValue('DB_SOCKET', ''));
+    $socket = trim((string)($db['socket'] ?? ''));
+    $name = trim((string)($db['name'] ?? ''));
+    $user = trim((string)($db['user'] ?? ''));
+    $pass = (string)($db['pass'] ?? '');
+    $charset = preg_replace('/[^a-zA-Z0-9_]/', '', (string)($db['charset'] ?? 'utf8mb4')) ?: 'utf8mb4';
 
-    if ($socket !== '' && strtolower((string)$db['host']) === 'localhost' && file_exists($socket)) {
-        $dsn = sprintf('mysql:unix_socket=%s;dbname=%s;charset=%s', $socket, $db['name'], $charset);
-    } else {
-        $dsn = sprintf('mysql:host=%s;port=%d;dbname=%s;charset=%s', $db['host'], $port, $db['name'], $charset);
+    if ($name === '' || $user === '' || ($host === '' && $socket === '')) {
+        throw new RuntimeException('Database environment variables (DB_HOST, DB_NAME, DB_USER) are not configured.');
     }
 
     $options = [
@@ -46,13 +60,58 @@ function getDb(): PDO
         PDO::ATTR_TIMEOUT            => 10,
     ];
 
-    $pdo = new PDO($dsn, $db['user'], $db['pass'], $options);
+    // Prefer explicit Unix socket when configured and available on disk
+    $useSocket = $socket !== '' && @file_exists($socket);
+    if ($useSocket) {
+        $dsn = sprintf('mysql:unix_socket=%s;dbname=%s;charset=%s', $socket, $name, $charset);
+        $mode = 'unix_socket';
+    } else {
+        if ($host === '') {
+            throw new RuntimeException('Database host is not configured and configured DB_SOCKET is unavailable.');
+        }
+        $dsn = sprintf('mysql:host=%s;port=%d;dbname=%s;charset=%s', $host, $port, $name, $charset);
+        $mode = 'tcp';
+    }
+
+    $pdo = new PDO($dsn, $user, $pass, $options);
 
     // Align MySQL session timezone with Asia/Kolkata (+05:30) and enforce utf8mb4
     $pdo->exec("SET time_zone = '+05:30'");
     $pdo->exec('SET NAMES utf8mb4 COLLATE utf8mb4_unicode_ci');
 
+    return ['pdo' => $pdo, 'mode' => $mode];
+}
+
+/**
+ * Create and cache the active PDO MySQL connection using config.php only.
+ */
+function getDb(): PDO
+{
+    static $pdo = null;
+    if ($pdo instanceof PDO) {
+        return $pdo;
+    }
+
+    $config = getAppConfig();
+    $tz = (string)($config['timezone'] ?? 'Asia/Kolkata');
+    @date_default_timezone_set($tz);
+
+    $conn = createPdoConnection($config['db'] ?? []);
+    $pdo = $conn['pdo'];
+    dbLastConnectionMode($conn['mode']);
     return $pdo;
+}
+
+/**
+ * Store or retrieve the transport mode used by getDb() ('tcp' | 'unix_socket' | null).
+ */
+function dbLastConnectionMode(?string $set = null): ?string
+{
+    static $mode = null;
+    if ($set !== null) {
+        $mode = $set;
+    }
+    return $mode;
 }
 
 /**
@@ -153,31 +212,48 @@ function dbCheckPrivileges(PDO $pdo): array
 }
 
 /**
- * Classify PDO/MySQL errors into safe, user-facing diagnostics without leaking secrets.
+ * Classify PDO/MySQL/PHP errors into safe, user-facing diagnostics without leaking secrets.
  *
- * @return array{code:string, message:string}
+ * @return array{code:string, status:string, message:string}
  */
 function classifyDatabaseError(Throwable $e): array
 {
     $code = (int)$e->getCode();
+    $sqlState = ($e instanceof PDOException && isset($e->errorInfo[0])) ? (string)$e->errorInfo[0] : '';
+    $driverCode = ($e instanceof PDOException && isset($e->errorInfo[1])) ? (int)$e->errorInfo[1] : $code;
     $msg = strtolower($e->getMessage());
 
+    if (str_contains($msg, 'extension missing: pdo_mysql')) {
+        return ['code' => 'pdo_mysql_missing', 'status' => 'extension_missing', 'message' => 'PHP extension pdo_mysql is not enabled. Enable it in Hostinger hPanel -> PHP Configuration.'];
+    }
+    if (str_contains($msg, 'extension missing: pdo')) {
+        return ['code' => 'pdo_missing', 'status' => 'extension_missing', 'message' => 'PHP PDO extension is not enabled. Enable it in Hostinger hPanel -> PHP Configuration.'];
+    }
     if (str_contains($msg, 'unsupported db_engine')) {
-        return ['code' => 'unsupported_engine', 'message' => 'DB_ENGINE must be set to mysql.'];
+        return ['code' => 'unsupported_engine', 'status' => 'config_error', 'message' => 'DB_ENGINE must be set to mysql.'];
     }
-    if (str_contains($msg, 'not configured')) {
-        return ['code' => 'env_missing', 'message' => 'Database environment variables (DB_HOST, DB_NAME, DB_USER) are missing in server .env.'];
+    if (str_contains($msg, 'not configured') || str_contains($msg, 'socket is unavailable')) {
+        return ['code' => 'env_missing', 'status' => 'env_missing', 'message' => 'Database environment variables (DB_HOST, DB_NAME, DB_USER) are missing or incomplete in server .env.'];
     }
-    if ($code === 1045 || str_contains($msg, 'access denied')) {
-        return ['code' => 'auth_failed', 'message' => 'MySQL rejected the configured username or password. Verify .env credentials in Hostinger hPanel.'];
+    if ($driverCode === 1045 || $sqlState === '28000' || str_contains($msg, 'access denied for user')) {
+        return ['code' => 'auth_failed', 'status' => 'auth_failed', 'message' => 'MySQL authentication failed. Verify DB_USER and DB_PASS in your private .env file.'];
     }
-    if ($code === 1049 || str_contains($msg, 'unknown database')) {
-        return ['code' => 'database_missing', 'message' => 'Configured MySQL database does not exist. Verify DB_NAME in server .env.'];
+    if ($driverCode === 1044 || $driverCode === 1142 || $driverCode === 1143) {
+        return ['code' => 'permission_denied', 'status' => 'permission_denied', 'message' => 'MySQL user lacks required privileges for this database.'];
     }
-    if ($code === 2002 || $code === 2003 || $code === 2005 || str_contains($msg, 'getaddrinfo') || str_contains($msg, 'connection refused') || str_contains($msg, 'timed out')) {
-        return ['code' => 'host_unreachable', 'message' => 'Unable to reach the MySQL host/port. Confirm Hostinger DB host/port and firewall access.'];
+    if ($driverCode === 1049 || str_contains($msg, 'unknown database')) {
+        return ['code' => 'database_missing', 'status' => 'connection_failed', 'message' => 'Configured MySQL database does not exist. Verify DB_NAME in your private .env file.'];
     }
-    return ['code' => 'connection_error', 'message' => 'Unable to establish a MySQL connection. Check server error logs.'];
+    if (
+        in_array($driverCode, [2002, 2003, 2005, 2006], true) ||
+        str_contains($msg, 'getaddrinfo') ||
+        str_contains($msg, 'connection refused') ||
+        str_contains($msg, 'no such file or directory') ||
+        str_contains($msg, 'timed out')
+    ) {
+        return ['code' => 'host_unreachable', 'status' => 'connection_failed', 'message' => 'Unable to reach the MySQL host/socket. Confirm DB_HOST (localhost or srv1493.hstgr.io) and DB_PORT in your private .env file.'];
+    }
+    return ['code' => 'connection_error', 'status' => 'connection_failed', 'message' => 'Unable to establish a MySQL connection. Check Hostinger PHP error logs.'];
 }
 
 /**
@@ -187,7 +263,6 @@ function classifyDatabaseError(Throwable $e): array
  */
 function splitSqlStatements(string $sql): array
 {
-    // Strip /* ... */ block comments (preserving MySQL conditional /*! ... */ comments)
     $sql = preg_replace('/\/\*(?!\!).*?\*\//s', '', $sql) ?? $sql;
 
     $lines = preg_split("/\r\n|\n|\r/", $sql) ?: [];

@@ -71,6 +71,56 @@ function getRoleModules(string $role): array
     return $map[$role] ?? ['dashboard'];
 }
 
+/**
+ * Safely resolve the currently authenticated user from a Bearer token, or return null.
+ * Never throws or exits — safe to call from diagnostic/health endpoints before DB setup.
+ */
+function getAuthenticatedUser(): ?array
+{
+    $token = getBearerToken();
+    if ($token === null) {
+        return null;
+    }
+
+    try {
+        $pdo = getDb();
+        $hash = hash('sha256', $token);
+        $stmt = $pdo->prepare(
+            'SELECT u.id, u.username, u.email, u.full_name, u.is_active, u.must_change_password,
+                    u.two_factor_enabled, u.last_login_at, u.failed_attempts, u.created_at,
+                    COALESCE(ur.role_id, "auditor") AS role
+             FROM user_sessions s
+             INNER JOIN users u ON u.id = s.user_id
+             LEFT JOIN user_roles ur ON ur.user_id = u.id
+             WHERE s.token_hash = :hash AND s.expires_at > NOW() AND u.is_active = 1
+             LIMIT 1'
+        );
+        $stmt->execute([':hash' => $hash]);
+        $user = $stmt->fetch();
+        if (!$user) {
+            return null;
+        }
+        $role = (string)$user['role'];
+        return [
+            'id' => (int)$user['id'],
+            'username' => (string)$user['username'],
+            'email' => (string)($user['email'] ?? ''),
+            'full_name' => (string)$user['full_name'],
+            'role' => $role,
+            'custom_modules' => [],
+            'permissions' => getRoleModules($role),
+            'is_active' => (bool)$user['is_active'],
+            'must_change_password' => (bool)$user['must_change_password'],
+            'two_factor_enabled' => (bool)$user['two_factor_enabled'],
+            'last_login_at' => $user['last_login_at'],
+            'failed_attempts' => (int)$user['failed_attempts'],
+            'created_at' => (string)$user['created_at'],
+        ];
+    } catch (Throwable $ignored) {
+        return null;
+    }
+}
+
 function requireAuth(): array
 {
     $token = getBearerToken();

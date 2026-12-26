@@ -54,7 +54,8 @@ function checkAlreadyInstalledFromConfig(): bool
     } catch (Throwable $ignored) {
         // DB not yet configured — check lock marker file outside public_html
     }
-    $lockMarker = dirname(__DIR__, 2) . '/.codicature_installed';
+    $roots = resolveHostingRoots();
+    $lockMarker = $roots['private_root'] . '/.codicature_installed';
     return is_file($lockMarker);
 }
 
@@ -97,18 +98,20 @@ function connectWithSubmittedDb(array $dbInput): array
         throw new InvalidArgumentException('Database name contains invalid characters.');
     }
 
-    $dsn = sprintf('mysql:host=%s;port=%d;dbname=%s;charset=%s', $host, $port, $name, $charset);
-    $pdo = new PDO($dsn, $user, $pass, [
-        PDO::ATTR_ERRMODE            => PDO::ERRMODE_EXCEPTION,
-        PDO::ATTR_DEFAULT_FETCH_MODE => PDO::FETCH_ASSOC,
-        PDO::ATTR_EMULATE_PREPARES   => false,
-        PDO::ATTR_TIMEOUT            => 10,
+    $conn = createPdoConnection([
+        'engine'  => 'mysql',
+        'host'    => $host,
+        'port'    => $port,
+        'socket'  => trim((string)($dbInput['socket'] ?? '')),
+        'name'    => $name,
+        'user'    => $user,
+        'pass'    => $pass,
+        'charset' => $charset,
     ]);
-    $pdo->exec("SET time_zone = '+05:30'");
-    $pdo->exec('SET NAMES utf8mb4 COLLATE utf8mb4_unicode_ci');
 
     return [
-        'pdo'     => $pdo,
+        'pdo'     => $conn['pdo'],
+        'mode'    => $conn['mode'],
         'host'    => $host,
         'port'    => $port,
         'name'    => $name,
@@ -204,8 +207,9 @@ if ($action === 'verify_token') {
 // POST ?action=requirements — Step 1 Server & Storage Checks
 // ---------------------------------------------------------------------------
 if ($action === 'requirements') {
-    $publicRoot = dirname(__DIR__);
-    $parentDir = dirname(__DIR__, 2);
+    $roots = resolveHostingRoots();
+    $publicRoot = $roots['is_nested_public'] ? dirname($roots['api_dir']) : $roots['public_root'];
+    $parentDir = $roots['private_root'];
     $uploadsDir = (string)($config['upload']['dir'] ?? ($publicRoot . '/uploads'));
     if (!is_dir($uploadsDir)) {
         @mkdir($uploadsDir, 0755, true);
@@ -498,18 +502,17 @@ if ($action === 'install') {
         $appSecret = bin2hex(random_bytes(32));
         $cronSecret = bin2hex(random_bytes(24));
         $waVerifyToken = bin2hex(random_bytes(20));
-        $backupDir = rtrim(dirname(__DIR__, 2), '/\\') . '/codicature_backups';
-        $existingBackupDir = trim((string)($config['backup_dir'] ?? ''));
-        if ($existingBackupDir !== '') {
-            $pubNorm = rtrim(str_replace('\\', '/', realpath(dirname(__DIR__)) ?: dirname(__DIR__)), '/') . '/';
-            $bkpNorm = rtrim(str_replace('\\', '/', realpath($existingBackupDir) ?: $existingBackupDir), '/') . '/';
-            if (str_starts_with($existingBackupDir, '/') && !str_starts_with($bkpNorm, $pubNorm)) {
-                $backupDir = $existingBackupDir;
-            }
+        $roots = resolveHostingRoots();
+        $backupDir = (string)($config['backup_dir'] ?? ($roots['private_root'] . '/codicature_backups'));
+        if (!isPathOutsidePublicRoot($backupDir)) {
+            $backupDir = $roots['private_root'] . '/codicature_backups';
         }
         @mkdir($backupDir, 0700, true);
         @file_put_contents($backupDir . '/.htaccess', "Options -Indexes\nRequire all denied\n");
-        $docsDir = rtrim(dirname(__DIR__, 2), '/\\') . '/codicature_private_docs';
+        $docsDir = (string)($config['private_docs_dir'] ?? ($roots['private_root'] . '/codicature_private_docs'));
+        if (!isPathOutsidePublicRoot($docsDir)) {
+            $docsDir = $roots['private_root'] . '/codicature_private_docs';
+        }
         @mkdir($docsDir, 0700, true);
         @file_put_contents($docsDir . '/.htaccess', "Options -Indexes\nRequire all denied\n");
 
@@ -601,8 +604,9 @@ if ($action === 'install') {
             ':tz'    => $timezone,
         ]);
         $pdo->commit();
-        @file_put_contents(dirname(__DIR__, 2) . '/.codicature_installed', date('c') . "\n");
-        @chmod(dirname(__DIR__, 2) . '/.codicature_installed', 0600);
+        $lockMarkerPath = resolveHostingRoots()['private_root'] . '/.codicature_installed';
+        @file_put_contents($lockMarkerPath, date('c') . "\n");
+        @chmod($lockMarkerPath, 0600);
 
         writeAuditLog($pdo, ['id' => $adminId, 'username' => $username], 'Web Installation Complete', 'System', 'codicature_schema.sql', [
             'schema_version'     => CODICATURE_SCHEMA_VERSION,

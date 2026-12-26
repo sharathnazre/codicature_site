@@ -4,11 +4,15 @@ declare(strict_types=1);
 require_once __DIR__ . '/env.php';
 
 /**
- * codiCature Environment-Driven Configuration
+ * codiCature Single Centralized Configuration Provider (/api/config.php)
  * Zero hardcoded credentials or tokens — all secrets come from server-side environment
- * variables or a `.env` file placed outside `public_html`.
+ * variables or a `.env` file placed outside the real `public_html`.
  * Direct HTTP access to this file is blocked by /api/.htaccess.
  */
+
+$roots = resolveHostingRoots();
+$publicRoot = $roots['public_root'];
+$privateRoot = $roots['private_root'];
 
 $appUrl = resolveAppUrl();
 $rawOrigins = envValue('ALLOWED_ORIGINS', '');
@@ -58,11 +62,21 @@ $tokenTtlHours = max(1, min(720, (int)envValue('TOKEN_TTL_HOURS', '8')));
 // Default upload size limit: 20 MB (20971520 bytes)
 $uploadMaxBytes = max(1024 * 1024, (int)envValue('UPLOAD_MAX_BYTES', '20971520'));
 
-// Resolve BACKUP_DIR outside public_html (never allows web-accessible directory)
-$publicRoot = realpath(dirname(__DIR__)) ?: dirname(__DIR__);
+// Keep BACKUP_DIR & private docs strictly outside the real public_html directory
 $configuredBackupDir = rtrim(envValue('BACKUP_DIR', ''), '/\\');
-$defaultBackupDir = rtrim(dirname(__DIR__, 2), '/\\') . '/codicature_backups';
-$backupDir = $configuredBackupDir !== '' ? $configuredBackupDir : $defaultBackupDir;
+$defaultBackupDir = $privateRoot . '/codicature_backups';
+$backupDir = ($configuredBackupDir !== '' && isPathOutsidePublicRoot($configuredBackupDir))
+    ? $configuredBackupDir
+    : $defaultBackupDir;
+
+$configuredDocsDir = rtrim(envValue('PRIVATE_DOCS_DIR', ''), '/\\');
+$defaultDocsDir = $privateRoot . '/codicature_private_docs';
+$privateDocsDir = ($configuredDocsDir !== '' && isPathOutsidePublicRoot($configuredDocsDir))
+    ? $configuredDocsDir
+    : $defaultDocsDir;
+
+// App root containing index.html / codicature_schema.sql / migrations / uploads
+$appRoot = $roots['is_nested_public'] ? dirname($roots['api_dir']) : $publicRoot;
 
 return [
     'app_env'          => envValue('APP_ENV', 'production'),
@@ -71,10 +85,23 @@ return [
     'timezone'         => envValue('APP_TIMEZONE', 'Asia/Kolkata'),
     'default_currency' => strtoupper(envValue('DEFAULT_CURRENCY', 'INR')),
 
+    'paths' => [
+        'api_dir'          => $roots['api_dir'],
+        'app_root'         => $appRoot,
+        'public_root'      => $publicRoot,
+        'private_root'     => $privateRoot,
+        'env_file_target'  => $privateRoot . '/.env',
+        'uploads_dir'      => $appRoot . '/uploads',
+        'backup_dir'       => $backupDir,
+        'private_docs_dir' => $privateDocsDir,
+        'is_nested_public' => $roots['is_nested_public'],
+    ],
+
     'db' => [
         'engine'  => strtolower(envValue('DB_ENGINE', 'mysql')),
         'host'    => envValue('DB_HOST', envValue('CODICATURE_DB_HOST', '')),
         'port'    => max(1, min(65535, (int)envValue('DB_PORT', envValue('CODICATURE_DB_PORT', '3306')))),
+        'socket'  => trim(envValue('DB_SOCKET', '')),
         'name'    => envValue('DB_NAME', envValue('CODICATURE_DB_NAME', '')),
         'user'    => envValue('DB_USER', envValue('CODICATURE_DB_USER', '')),
         'pass'    => envValue('DB_PASS', envValue('CODICATURE_DB_PASS', '')),
@@ -115,11 +142,11 @@ return [
     // Upload rules (20 MB default)
     'upload' => [
         'max_bytes' => $uploadMaxBytes,
-        'dir'       => $publicRoot . '/uploads',
+        'dir'       => $appRoot . '/uploads',
     ],
 
-    // Private backup & documents storage (must reside outside public_html)
-    'backup_dir'        => $backupDir,
-    'private_docs_dir'  => rtrim(dirname(__DIR__, 2), '/\\') . '/codicature_private_docs',
-    'public_root'       => $publicRoot,
+    // Private backup & documents storage (strictly outside real public_html)
+    'backup_dir'       => $backupDir,
+    'private_docs_dir' => $privateDocsDir,
+    'public_root'      => $publicRoot,
 ];

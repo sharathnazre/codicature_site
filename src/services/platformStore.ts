@@ -430,7 +430,11 @@ export interface DbTestResult {
   };
   database?: {
     connected: boolean;
+    status?: string;
+    select_1_ok?: boolean;
+    connection_mode?: 'tcp' | 'unix_socket' | null;
     engine?: string;
+    auth_method?: string;
     error_code: string | null;
     message: string;
     server_version: string | null;
@@ -482,7 +486,7 @@ function describeHttpFailure(endpoint: string, status: number): string {
   return `HTTP ${status} — Unexpected response from ${endpoint}.`;
 }
 
-export async function testDatabaseConnection(): Promise<DbTestResult> {
+export async function testDatabaseConnection(installToken?: string): Promise<DbTestResult> {
   const info = getApiResolutionInfo();
   if (info.isPreview) {
     return {
@@ -495,6 +499,9 @@ export async function testDatabaseConnection(): Promise<DbTestResult> {
   const headers: Record<string, string> = {};
   if (memoryToken) {
     headers.Authorization = `Bearer ${memoryToken}`;
+  }
+  if (installToken && installToken.trim().length > 0) {
+    headers['X-Install-Token'] = installToken.trim();
   }
   try {
     const res = await fetch(endpoint, { headers, cache: 'no-store' });
