@@ -30,6 +30,9 @@ RewriteRule ^ - [L]
 # Dynamic XML sitemap served by PHP from MySQL
 RewriteRule ^sitemap\.xml$ /api/sitemap.php [L]
 
+# Allow standalone PHP fallback installer directly with noindex headers
+RewriteRule ^install\.php$ - [L,E=NOINDEX:1]
+
 # Serve /install and /admin React SPA routes directly without requiring PHP or MySQL
 RewriteRule ^(install|admin)(/.*)?$ index.html [L,E=NOINDEX:1]
 

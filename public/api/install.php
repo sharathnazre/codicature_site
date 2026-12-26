@@ -30,6 +30,7 @@ require_once __DIR__ . '/smtp_mailer.php';
 require_once __DIR__ . '/backup_helper.php';
 require_once __DIR__ . '/bootstrap_helper.php';
 require_once __DIR__ . '/migration_runner.php';
+require_once __DIR__ . '/install_core.php';
 
 $method = $_SERVER['REQUEST_METHOD'] ?? 'GET';
 $action = $_GET['action'] ?? 'status';
@@ -172,6 +173,7 @@ if ($method === 'GET' && $action === 'status') {
         ]);
     }
     $envMeta = envLoaderMeta();
+    $envDbReady = !empty($config['db']['host']) && !empty($config['db']['name']) && !empty($config['db']['user']);
     sendJson([
         'ok'                     => true,
         'is_installed'           => false,
@@ -179,6 +181,8 @@ if ($method === 'GET' && $action === 'status') {
         'requires_install_token' => true,
         'token_configured'       => $tokenConfigured,
         'env_file_found'         => !empty($envMeta['file_found']),
+        'env_db_ready'           => $envDbReady,
+        'expected_database_name' => EXPECTED_PROD_DB_NAME,
     ]);
 }
 
@@ -201,6 +205,35 @@ if ($action === 'verify_token') {
         'ok'      => true,
         'message' => 'Installation token verified.',
     ]);
+}
+
+// ---------------------------------------------------------------------------
+// POST ?action=preflight — Read-only verification against existing .env DB
+// ---------------------------------------------------------------------------
+if ($action === 'preflight') {
+    $expectedDb = EXPECTED_PROD_DB_NAME;
+    $report = inspectExistingEnvDatabase($config, $expectedDb);
+    sendJson($report, $report['ok'] ? 200 : 400);
+}
+
+// ---------------------------------------------------------------------------
+// POST ?action=install_from_env — Authorized one-click install keeping .env intact
+// ---------------------------------------------------------------------------
+if ($action === 'install_from_env') {
+    $adminInput = is_array($body['admin'] ?? null) ? $body['admin'] : [];
+    $bizInput = is_array($body['business'] ?? null) ? $body['business'] : [];
+    $initialWorkspace = is_array($body['initial_state'] ?? null) ? $body['initial_state'] : null;
+
+    $result = executeAuthorizedEnvInstall(
+        $config,
+        $adminInput,
+        $bizInput,
+        $initialWorkspace,
+        EXPECTED_PROD_DB_NAME
+    );
+    $status = (int)($result['status'] ?? ($result['ok'] ? 201 : 400));
+    unset($result['status']);
+    sendJson($result, $status);
 }
 
 // ---------------------------------------------------------------------------

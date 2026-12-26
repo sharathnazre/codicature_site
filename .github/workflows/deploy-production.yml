@@ -44,6 +44,7 @@ jobs:
         run: |
           set -euo pipefail
           find public/api deploy -type f -name '*.php' -print0 | xargs -0 -n1 php -l
+          php -l public/install.php
 
       - name: Build production frontend & PHP bundle
         env:
@@ -58,7 +59,9 @@ jobs:
             "dist/.htaccess"
             "dist/api/.htaccess"
             "dist/uploads/.htaccess"
+            "dist/install.php"
             "dist/api/install.php"
+            "dist/api/install_core.php"
             "dist/api/db.php"
             "dist/api/db_test.php"
             "dist/api/env.php"

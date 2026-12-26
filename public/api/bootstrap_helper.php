@@ -250,10 +250,181 @@ function seedApplicationDefaults(PDO $pdo, array $config, string $actor = 'insta
     }
     $counts['notification_templates'] = count($templates);
 
-    // 8. Default blog categories & CMS placeholder config (only if missing)
+    // 8. Default blog categories (only if missing)
     $catStmt = $pdo->prepare('INSERT IGNORE INTO blog_categories (name, slug) VALUES (:n, :s)');
     foreach ([['Cybersecurity', 'cybersecurity'], ['Cloud & Servers', 'cloud-servers'], ['Software Engineering', 'software-engineering'], ['AI & Automation', 'ai-automation']] as [$cn, $cs]) {
         $catStmt->execute([':n' => $cn, ':s' => $cs]);
+    }
+    $counts['blog_categories'] = 4;
+
+    // 9. Default navigation items (only when empty so admin edits are never overwritten)
+    $navCount = dbTableExists($pdo, 'navigation_items')
+        ? (int)$pdo->query('SELECT COUNT(*) FROM navigation_items')->fetchColumn()
+        : 0;
+    if (dbTableExists($pdo, 'navigation_items') && $navCount === 0) {
+        $menuIds = [];
+        $rows = $pdo->query('SELECT id, location FROM navigation_menus')->fetchAll();
+        foreach ($rows as $row) {
+            $menuIds[(string)$row['location']] = (int)$row['id'];
+        }
+        $niStmt = $pdo->prepare(
+            'INSERT INTO navigation_items (menu_id, parent_id, label, path, description, sort_order, is_visible)
+             VALUES (:mid, NULL, :lbl, :path, :desc, :sort, 1)'
+        );
+        $headerItems = [
+            ['Home', '/', 'Overview & capabilities', 1],
+            ['Services', '/services', 'Software, Cloud & Security', 2],
+            ['Solutions', '/solutions', 'Enterprise IT solutions', 3],
+            ['Portfolio', '/portfolio', 'Selected client work', 4],
+            ['Insights', '/blog', 'Engineering & security notes', 5],
+            ['About', '/about', 'About codiCature', 6],
+            ['Contact', '/contact', 'Start a conversation', 7],
+        ];
+        if (!empty($menuIds['header'])) {
+            foreach ($headerItems as [$lbl, $path, $desc, $sort]) {
+                $niStmt->execute([':mid' => $menuIds['header'], ':lbl' => $lbl, ':path' => $path, ':desc' => $desc, ':sort' => $sort]);
+            }
+        }
+        if (!empty($menuIds['footer_services'])) {
+            foreach ([
+                ['Custom Software', '/services', 'Web & enterprise apps', 1],
+                ['Cloud & Hosting', '/services', 'Managed infrastructure', 2],
+                ['Cybersecurity', '/services', 'Hardening & monitoring', 3],
+            ] as [$lbl, $path, $desc, $sort]) {
+                $niStmt->execute([':mid' => $menuIds['footer_services'], ':lbl' => $lbl, ':path' => $path, ':desc' => $desc, ':sort' => $sort]);
+            }
+        }
+        if (!empty($menuIds['footer_company'])) {
+            foreach ([
+                ['About Us', '/about', '', 1],
+                ['Portfolio', '/portfolio', '', 2],
+                ['Contact', '/contact', '', 3],
+            ] as [$lbl, $path, $desc, $sort]) {
+                $niStmt->execute([':mid' => $menuIds['footer_company'], ':lbl' => $lbl, ':path' => $path, ':desc' => $desc, ':sort' => $sort]);
+            }
+        }
+        if (!empty($menuIds['footer_resources'])) {
+            foreach ([
+                ['Solutions', '/solutions', '', 1],
+                ['Blog & Insights', '/blog', '', 2],
+            ] as [$lbl, $path, $desc, $sort]) {
+                $niStmt->execute([':mid' => $menuIds['footer_resources'], ':lbl' => $lbl, ':path' => $path, ':desc' => $desc, ':sort' => $sort]);
+            }
+        }
+        $navCount = (int)$pdo->query('SELECT COUNT(*) FROM navigation_items')->fetchColumn();
+    }
+    $counts['navigation_items'] = $navCount;
+
+    // 10. Default CMS pages (only when empty)
+    $pagesCount = dbTableExists($pdo, 'pages')
+        ? (int)$pdo->query('SELECT COUNT(*) FROM pages')->fetchColumn()
+        : 0;
+    if (dbTableExists($pdo, 'pages') && $pagesCount === 0) {
+        $pgStmt = $pdo->prepare(
+            'INSERT IGNORE INTO pages (slug, title, template, status, seo_json)
+             VALUES (:slug, :title, :tpl, "published", :seo)'
+        );
+        $defaultPages = [
+            ['home', 'Home', 'home', 'codiCature — Inspire Now'],
+            ['about', 'About codiCature', 'editorial', 'About — codiCature'],
+            ['services', 'Services', 'catalog', 'Services — codiCature'],
+            ['solutions', 'Solutions', 'catalog', 'Solutions — codiCature'],
+            ['portfolio', 'Portfolio', 'portfolio', 'Portfolio — codiCature'],
+            ['blog', 'Insights & Blog', 'blog', 'Blog — codiCature'],
+            ['contact', 'Contact', 'contact', 'Contact — codiCature'],
+        ];
+        foreach ($defaultPages as [$slug, $title, $tpl, $seoTitle]) {
+            $pgStmt->execute([
+                ':slug'  => $slug,
+                ':title' => $title,
+                ':tpl'   => $tpl,
+                ':seo'   => json_encode(['title' => $seoTitle, 'description' => 'codiCature enterprise software, cloud, and cybersecurity services.'], JSON_UNESCAPED_UNICODE),
+            ]);
+        }
+        $pagesCount = (int)$pdo->query('SELECT COUNT(*) FROM pages')->fetchColumn();
+    }
+    $counts['pages'] = $pagesCount;
+
+    // 11. Default invoice templates (only when empty)
+    $invTplCount = dbTableExists($pdo, 'invoice_templates')
+        ? (int)$pdo->query('SELECT COUNT(*) FROM invoice_templates')->fetchColumn()
+        : 0;
+    if (dbTableExists($pdo, 'invoice_templates') && $invTplCount === 0) {
+        $itStmt = $pdo->prepare(
+            'INSERT INTO invoice_templates (name, heading, accent_color, config_json)
+             VALUES (:name, :heading, :color, :cfg)'
+        );
+        $itStmt->execute([
+            ':name'    => 'Default GST Tax Invoice',
+            ':heading' => 'TAX INVOICE',
+            ':color'   => '#123B5D',
+            ':cfg'     => json_encode([
+                'isGst'            => true,
+                'showHsnSac'       => true,
+                'showBankDetails'  => true,
+                'showTerms'        => true,
+                'defaultRate'      => 18,
+                'cgstSgstSplit'    => true,
+                'stateCode'        => '33',
+                'stateName'        => 'Tamil Nadu',
+                'currency'         => $curr,
+            ], JSON_UNESCAPED_UNICODE),
+        ]);
+        $itStmt->execute([
+            ':name'    => 'Non-GST Bill of Supply',
+            ':heading' => 'BILL OF SUPPLY',
+            ':color'   => '#007AFF',
+            ':cfg'     => json_encode([
+                'isGst'            => false,
+                'showHsnSac'       => false,
+                'showBankDetails'  => true,
+                'showTerms'        => true,
+                'defaultRate'      => 0,
+                'cgstSgstSplit'    => false,
+                'currency'         => $curr,
+            ], JSON_UNESCAPED_UNICODE),
+        ]);
+        $invTplCount = (int)$pdo->query('SELECT COUNT(*) FROM invoice_templates')->fetchColumn();
+    }
+    $counts['invoice_templates'] = $invTplCount;
+
+    // 12. Fallback company_settings & theme_settings (only when id=1 is absent)
+    if (dbTableExists($pdo, 'company_settings')) {
+        $csExists = (int)$pdo->query('SELECT COUNT(*) FROM company_settings WHERE id = 1')->fetchColumn() > 0;
+        if (!$csExists) {
+            $companyCfg = [
+                'brandName' => (string)($config['app_name'] ?? 'codiCature'),
+                'tagline'   => 'Inspire Now',
+                'website'   => (string)($config['app_url'] ?? 'https://codicature.com'),
+                'email'     => (string)($config['smtp']['from_email'] ?? 'info@codicature.com'),
+                'currency'  => $curr,
+                'timezone'  => $tz,
+                'stateCode' => '33',
+                'stateName' => 'Tamil Nadu',
+            ];
+            $pdo->prepare('INSERT IGNORE INTO company_settings (id, config_json) VALUES (1, :j)')
+                ->execute([':j' => json_encode($companyCfg, JSON_UNESCAPED_UNICODE)]);
+        }
+    }
+    if (dbTableExists($pdo, 'theme_settings')) {
+        $tsExists = (int)$pdo->query('SELECT COUNT(*) FROM theme_settings WHERE id = 1')->fetchColumn() > 0;
+        if (!$tsExists) {
+            $themeCfg = [
+                'primaryBg'          => '#FFFFFF',
+                'secondaryBg'        => '#F5F5F7',
+                'primaryText'        => '#1D1D1F',
+                'brandNavy'          => '#123B5D',
+                'brandYellow'        => '#F5C451',
+                'electricBlue'       => '#007AFF',
+                'vibrantPurple'      => '#6E56CF',
+                'freshGreen'         => '#10B981',
+                'borderRadiusPx'     => 16,
+                'fontFamily'         => 'Manrope',
+                'animationIntensity' => 'subtle',
+            ];
+            $pdo->prepare('INSERT IGNORE INTO theme_settings (id, tokens_json) VALUES (1, :j)')
+                ->execute([':j' => json_encode($themeCfg, JSON_UNESCAPED_UNICODE)]);
+        }
     }
 
     return $counts;

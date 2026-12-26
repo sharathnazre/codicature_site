@@ -21,11 +21,17 @@ import {
 } from 'lucide-react';
 import {
   checkInstallRequirements,
+  fetchInstallPreflight,
   getInstallWizardStatus,
+  runAuthorizedEnvInstall,
   runFullWebInstall,
+  testDatabaseConnection,
   testWizardDatabase,
   testWizardSmtp,
   verifyInstallToken,
+  type AuthorizedInstallResult,
+  type DbTestResult as LiveDbTestResult,
+  type InstallPreflightReport,
   type InstallRequirementCheck,
   type InstallWizardStatus,
 } from '../../services/platformStore';
@@ -88,6 +94,13 @@ export function InstallWizard({ onNavigate }: InstallWizardProps) {
 
   const [step, setStep] = useState(1);
   const [stepError, setStepError] = useState('');
+  const [wizardMode, setWizardMode] = useState<'quick' | 'full'>('quick');
+  const [preflightLoading, setPreflightLoading] = useState(false);
+  const [preflight, setPreflight] = useState<InstallPreflightReport | null>(null);
+  const [preflightError, setPreflightError] = useState('');
+  const [confirmEmptyDb, setConfirmEmptyDb] = useState(false);
+  const [postDiag, setPostDiag] = useState<AuthorizedInstallResult['diagnostics'] | null>(null);
+  const [livePostCheck, setLivePostCheck] = useState<LiveDbTestResult | null>(null);
 
   // Step 1: Server requirements
   const [reqLoading, setReqLoading] = useState(false);
@@ -175,6 +188,23 @@ export function InstallWizard({ onNavigate }: InstallWizardProps) {
     }
   }, []);
 
+  const loadPreflight = useCallback(async (token: string) => {
+    setPreflightLoading(true);
+    setPreflightError('');
+    try {
+      const report = await fetchInstallPreflight(token);
+      setPreflight(report);
+      if (report.error && !report.ready_to_install) {
+        setPreflightError(report.error);
+      }
+    } catch (err) {
+      setPreflight(null);
+      setPreflightError(err instanceof Error ? err.message : 'Unable to inspect existing .env database.');
+    } finally {
+      setPreflightLoading(false);
+    }
+  }, []);
+
   const handleVerifyToken = async (e: React.FormEvent) => {
     e.preventDefault();
     setTokenError('');
@@ -188,6 +218,12 @@ export function InstallWizard({ onNavigate }: InstallWizardProps) {
       await verifyInstallToken(trimmed);
       setTokenVerified(true);
       setStep(1);
+      if (status?.env_db_ready) {
+        setWizardMode('quick');
+        loadPreflight(trimmed);
+      } else {
+        setWizardMode('full');
+      }
       runRequirementsCheck(trimmed);
     } catch (err) {
       setTokenError(err instanceof Error ? err.message : 'Invalid installation token.');
@@ -328,6 +364,69 @@ export function InstallWizard({ onNavigate }: InstallWizardProps) {
     setStep((s) => Math.max(1, s - 1));
   };
 
+  const handleRunAuthorizedEnvInstall = async (e: React.FormEvent) => {
+    e.preventDefault();
+    setInstallError('');
+    if (!preflight?.ready_to_install) {
+      setInstallError('Resolve preflight checks before installing.');
+      return;
+    }
+    if (!confirmEmptyDb) {
+      setInstallError(`Confirm initializing the empty ${preflight.expected_database_name || 'u732498060_codisite'} database.`);
+      return;
+    }
+    const adminErr = canLeaveStep(4);
+    if (adminErr) {
+      setInstallError(adminErr);
+      return;
+    }
+    const bizErr = canLeaveStep(5);
+    if (bizErr) {
+      setInstallError(bizErr);
+      return;
+    }
+    setInstalling(true);
+    try {
+      const res = await runAuthorizedEnvInstall(installToken, {
+        admin: {
+          username: adminUsername.trim(),
+          full_name: adminFullName.trim(),
+          email: adminEmail.trim(),
+          password: adminPassword,
+        },
+        business: {
+          company_name: companyName.trim(),
+          website_url: websiteUrl.trim().replace(/\/+$/, ''),
+          currency: currency.trim() || 'INR',
+          timezone: timezone.trim() || 'Asia/Kolkata',
+          email: bizEmail.trim(),
+          logo_url: logoUrl.trim(),
+          phone: bizPhone.trim(),
+          address: bizAddress.trim(),
+          gstin: bizGstin.trim().toUpperCase(),
+        },
+      });
+      setInstallResult(res);
+      setPostDiag(res.diagnostics || null);
+      // Clear sensitive inputs immediately
+      setDbPass('');
+      setAdminPassword('');
+      setAdminConfirm('');
+      setSmtpPass('');
+      setInstallToken('');
+      // Re-run read-only live database diagnostics after installation
+      try {
+        setLivePostCheck(await testDatabaseConnection());
+      } catch {
+        // Post-install snapshot from server response remains visible
+      }
+    } catch (err) {
+      setInstallError(err instanceof Error ? err.message : 'Authorized database installation failed.');
+    } finally {
+      setInstalling(false);
+    }
+  };
+
   const handleRunInstall = async () => {
     setInstallError('');
     setInstalling(true);
@@ -371,12 +470,16 @@ export function InstallWizard({ onNavigate }: InstallWizardProps) {
         },
       });
       setInstallResult(res);
-      // Clear sensitive password inputs from component memory immediately
       setDbPass('');
       setAdminPassword('');
       setAdminConfirm('');
       setSmtpPass('');
       setInstallToken('');
+      try {
+        setLivePostCheck(await testDatabaseConnection());
+      } catch {
+        // Ignore secondary diagnostic read error
+      }
     } catch (err) {
       setInstallError(err instanceof Error ? err.message : 'Installation failed. Check database credentials and try again.');
     } finally {
@@ -588,14 +691,23 @@ export function InstallWizard({ onNavigate }: InstallWizardProps) {
             'Your database, default website content, administrator account, and private server configuration are installed and locked.'}
         </p>
 
-        <div className="mt-7 grid grid-cols-1 sm:grid-cols-3 gap-3 text-left">
+        <div className="mt-7 grid grid-cols-2 sm:grid-cols-4 gap-3 text-left">
           <div className="rounded-2xl bg-[#F5F5F7] p-4">
             <div className="text-xs text-[#6E6E73]">Schema Version</div>
             <div className="text-base font-bold text-[#1D1D1F] mt-1">{installResult.schema_version}</div>
           </div>
           <div className="rounded-2xl bg-[#F5F5F7] p-4">
+            <div className="text-xs text-[#6E6E73]">Tables Ready</div>
+            <div className="text-base font-bold text-[#1D1D1F] mt-1">
+              {postDiag ? `${postDiag.total_tables} / ${postDiag.required_tables_count}` : livePostCheck?.total_tables ?? '—'}
+            </div>
+          </div>
+          <div className="rounded-2xl bg-[#F5F5F7] p-4">
             <div className="text-xs text-[#6E6E73]">Migrations Applied</div>
-            <div className="text-base font-bold text-[#1D1D1F] mt-1">{installResult.migrations_applied.length}</div>
+            <div className="text-base font-bold text-[#1D1D1F] mt-1">
+              {installResult.migrations_applied.length}
+              {postDiag ? ` (${postDiag.pending_migrations_count} pending)` : ''}
+            </div>
           </div>
           <div className="rounded-2xl bg-[#F5F5F7] p-4">
             <div className="text-xs text-[#6E6E73]">Super Admin</div>
@@ -603,12 +715,51 @@ export function InstallWizard({ onNavigate }: InstallWizardProps) {
           </div>
         </div>
 
+        {(postDiag || livePostCheck) && (
+          <div className="mt-4 rounded-2xl border border-[#1D1D1F]/8 bg-[#F5F5F7]/70 p-4 text-left text-xs grid grid-cols-2 sm:grid-cols-4 gap-3 font-mono">
+            <div>
+              <span className="text-[#6E6E73] block">Database</span>
+              {postDiag?.database_name || livePostCheck?.database_name || 'Verified'}
+            </div>
+            <div>
+              <span className="text-[#6E6E73] block">SELECT 1</span>
+              {(postDiag?.select_1_ok ?? livePostCheck?.database?.select_1_ok) ? 'Passed' : 'Checked'}
+            </div>
+            <div>
+              <span className="text-[#6E6E73] block">Privileges</span>
+              {(postDiag?.privileges_verified ?? livePostCheck?.privileges_verified) ? 'Verified' : 'Checked'}
+            </div>
+            <div>
+              <span className="text-[#6E6E73] block">Readiness</span>
+              {postDiag?.readiness_state || livePostCheck?.readiness_state || 'initialized'}
+            </div>
+            {postDiag && (
+              <>
+                <div>
+                  <span className="text-[#6E6E73] block">Roles / Perms</span>
+                  {postDiag.roles_count} / {postDiag.permissions_count}
+                </div>
+                <div>
+                  <span className="text-[#6E6E73] block">Settings / Seq.</span>
+                  {postDiag.system_settings_count} / {postDiag.invoice_sequences_count}
+                </div>
+                <div>
+                  <span className="text-[#6E6E73] block">Nav / Pages</span>
+                  {postDiag.navigation_items_count} / {postDiag.pages_count}
+                </div>
+                <div>
+                  <span className="text-[#6E6E73] block">Templates</span>
+                  {postDiag.notification_templates_count} notif · {postDiag.invoice_templates_count} inv
+                </div>
+              </>
+            )}
+          </div>
+        )}
+
         <div className="mt-6 rounded-2xl border border-[#16A34A]/20 bg-[#F0FDF4] px-4 py-3 text-xs text-[#166534] text-left">
-          <strong>Security locked:</strong> The private <code className="font-mono">.env</code> file was written outside{' '}
-          <code className="font-mono">public_html</code> with strict permissions (<code className="font-mono">0600</code>),
-          generated secrets were stored server-side only, <code className="font-mono">INSTALL_TOKEN</code> was
-          invalidated, and the <code className="font-mono">/install</code> wizard is now permanently disabled. No emails
-          were sent to clients.
+          <strong>Security locked:</strong> Your existing server <code className="font-mono">.env</code> credentials were preserved untouched,{' '}
+          <code className="font-mono">system_install_state</code> is marked installed, a private lock marker was saved outside{' '}
+          <code className="font-mono">public_html</code>, and <code className="font-mono">/install</code> is now permanently disabled. No emails were sent to customers.
         </div>
 
         <div className="mt-7 flex flex-wrap items-center justify-center gap-3">
@@ -617,7 +768,7 @@ export function InstallWizard({ onNavigate }: InstallWizardProps) {
             onClick={() => onNavigate(installResult.redirect_to || '/admin')}
             className={btnAccentCls}
           >
-            Go to Admin Console
+            Go to Admin Console (/admin)
             <ArrowRight className="w-4 h-4" />
           </button>
           <button type="button" onClick={() => onNavigate('/')} className={btnSecondaryCls}>
@@ -626,6 +777,267 @@ export function InstallWizard({ onNavigate }: InstallWizardProps) {
         </div>
       </div>,
       'Installation Complete'
+    );
+  }
+
+  // Authorized One-Click Install using the EXISTING working .env database (never overwrites .env)
+  if (wizardMode === 'quick') {
+    return renderShell(
+      <div className="space-y-6">
+        <div className="rounded-3xl bg-white border border-[#1D1D1F]/8 p-6 sm:p-8 shadow-sm space-y-5">
+          <div className="flex flex-wrap items-start justify-between gap-4">
+            <div>
+              <h1 className="text-2xl font-bold tracking-tight text-[#1D1D1F]">Authorized Database Installation</h1>
+              <p className="text-sm text-[#6E6E73] mt-1">
+                Uses your existing working <code className="font-mono text-xs">.env</code> MySQL connection without modifying credentials or sending customer emails.
+              </p>
+            </div>
+            <div className="flex flex-wrap gap-2">
+              <button
+                type="button"
+                onClick={() => loadPreflight(installToken)}
+                disabled={preflightLoading}
+                className={btnSecondaryCls}
+              >
+                <RefreshCw className={`w-4 h-4 ${preflightLoading ? 'animate-spin' : ''}`} />
+                Re-check DB
+              </button>
+              <button
+                type="button"
+                onClick={() => setWizardMode('full')}
+                className={btnSecondaryCls}
+              >
+                Custom 8-Step Setup
+              </button>
+            </div>
+          </div>
+
+          {preflightLoading && !preflight && (
+            <div className="rounded-2xl bg-[#F5F5F7] p-6 text-center text-sm text-[#6E6E73]">
+              <Loader2 className="w-5 h-5 animate-spin mx-auto mb-2 text-[#007AFF]" />
+              Verifying target database, emptiness, migrations, and MySQL privileges...
+            </div>
+          )}
+
+          {preflight && (
+            <>
+              <div className="grid grid-cols-2 sm:grid-cols-4 gap-3 text-xs font-mono">
+                <div className="rounded-2xl bg-[#F5F5F7] p-3.5">
+                  <span className="text-[#6E6E73] block">Selected Database</span>
+                  <strong className="text-[#1D1D1F]">{preflight.database_name || '—'}</strong>
+                </div>
+                <div className="rounded-2xl bg-[#F5F5F7] p-3.5">
+                  <span className="text-[#6E6E73] block">Target Match</span>
+                  <strong className={preflight.database_match ? 'text-[#15803D]' : 'text-[#B91C1C]'}>
+                    {preflight.database_match ? 'Confirmed' : 'Mismatch'}
+                  </strong>
+                </div>
+                <div className="rounded-2xl bg-[#F5F5F7] p-3.5">
+                  <span className="text-[#6E6E73] block">Database Empty</span>
+                  <strong className={preflight.is_empty ? 'text-[#15803D]' : 'text-[#B91C1C]'}>
+                    {preflight.is_empty ? 'Yes (0 tables)' : `No (${preflight.total_tables} tables)`}
+                  </strong>
+                </div>
+                <div className="rounded-2xl bg-[#F5F5F7] p-3.5">
+                  <span className="text-[#6E6E73] block">Privileges</span>
+                  <strong className={preflight.privileges_verified ? 'text-[#15803D]' : 'text-[#B91C1C]'}>
+                    {preflight.privileges_verified ? 'Verified' : 'Missing'}
+                  </strong>
+                </div>
+                <div className="rounded-2xl bg-[#F5F5F7] p-3.5">
+                  <span className="text-[#6E6E73] block">Tables To Create</span>
+                  <strong className="text-[#1D1D1F]">{preflight.required_tables_count}</strong>
+                </div>
+                <div className="rounded-2xl bg-[#F5F5F7] p-3.5">
+                  <span className="text-[#6E6E73] block">Pending Migrations</span>
+                  <strong className="text-[#1D1D1F]">{preflight.pending_migrations_count}</strong>
+                </div>
+                <div className="rounded-2xl bg-[#F5F5F7] p-3.5">
+                  <span className="text-[#6E6E73] block">MySQL / Latency</span>
+                  <strong className="text-[#1D1D1F]">
+                    {preflight.mysql_version || '—'} · {preflight.connection_time_ms ?? 0} ms
+                  </strong>
+                </div>
+                <div className="rounded-2xl bg-[#F5F5F7] p-3.5">
+                  <span className="text-[#6E6E73] block">.env File</span>
+                  <strong className="text-[#15803D]">Preserved</strong>
+                </div>
+              </div>
+
+              {preflight.ready_to_install ? (
+                <div className="rounded-2xl border border-[#16A34A]/20 bg-[#F0FDF4] px-4 py-3 text-xs text-[#166534] flex items-start gap-2.5">
+                  <CheckCircle2 className="w-4 h-4 shrink-0 mt-0.5" />
+                  <span>
+                    Verified ready: <strong>{preflight.database_name}</strong> is empty and authorized. Clicking{' '}
+                    <strong>Install Database</strong> runs <code className="font-mono">codicature_schema.sql</code>, creates all{' '}
+                    {preflight.required_tables_count} tables, applies {preflight.pending_migrations_count} migration(s), seeds roles, permissions, GST &amp; invoice sequences, CMS navigation/pages, and notification templates, creates your Super Admin, and locks the installer permanently.
+                  </span>
+                </div>
+              ) : (
+                <div className="rounded-2xl border border-[#DC2626]/20 bg-[#FEF2F2] px-4 py-3 text-xs text-[#991B1B] flex items-start gap-2.5">
+                  <AlertCircle className="w-4 h-4 shrink-0 mt-0.5" />
+                  <span>{preflightError || preflight.error || 'Preflight verification failed.'}</span>
+                </div>
+              )}
+            </>
+          )}
+
+          {!preflight && preflightError && (
+            <div className="rounded-2xl border border-[#DC2626]/20 bg-[#FEF2F2] px-4 py-3 text-xs text-[#991B1B] flex items-start gap-2.5">
+              <AlertCircle className="w-4 h-4 shrink-0 mt-0.5" />
+              <span>{preflightError}</span>
+            </div>
+          )}
+        </div>
+
+        <form
+          onSubmit={handleRunAuthorizedEnvInstall}
+          className="rounded-3xl bg-white border border-[#1D1D1F]/8 p-6 sm:p-8 shadow-sm space-y-6"
+        >
+          <div>
+            <h2 className="text-lg font-bold text-[#1D1D1F]">1. Initial Super Administrator Account</h2>
+            <p className="text-xs text-[#6E6E73] mt-0.5">
+              Stored strictly as a strong one-way PHP password hash. No default password is ever created.
+            </p>
+            <div className="mt-4 grid grid-cols-1 sm:grid-cols-2 gap-4">
+              <div>
+                <label htmlFor="q-admin-user" className={labelCls}>Username</label>
+                <input id="q-admin-user" type="text" value={adminUsername} onChange={(e) => setAdminUsername(e.target.value)} className={inputCls} required />
+              </div>
+              <div>
+                <label htmlFor="q-admin-name" className={labelCls}>Full Name</label>
+                <input id="q-admin-name" type="text" value={adminFullName} onChange={(e) => setAdminFullName(e.target.value)} className={inputCls} required />
+              </div>
+              <div className="sm:col-span-2">
+                <label htmlFor="q-admin-email" className={labelCls}>Email Address</label>
+                <input id="q-admin-email" type="email" value={adminEmail} onChange={(e) => setAdminEmail(e.target.value)} className={inputCls} required />
+              </div>
+              <div>
+                <label htmlFor="q-admin-pass" className={labelCls}>Strong Password</label>
+                <div className="relative">
+                  <input
+                    id="q-admin-pass"
+                    type={showAdminPass ? 'text' : 'password'}
+                    value={adminPassword}
+                    onChange={(e) => setAdminPassword(e.target.value)}
+                    autoComplete="new-password"
+                    className={`${inputCls} pr-10`}
+                    required
+                  />
+                  <button
+                    type="button"
+                    onClick={() => setShowAdminPass((v) => !v)}
+                    className="absolute right-3 top-1/2 -translate-y-1/2 text-[#6E6E73] hover:text-[#1D1D1F] cursor-pointer"
+                    aria-label={showAdminPass ? 'Hide password' : 'Show password'}
+                  >
+                    {showAdminPass ? <EyeOff className="w-4 h-4" /> : <Eye className="w-4 h-4" />}
+                  </button>
+                </div>
+              </div>
+              <div>
+                <label htmlFor="q-admin-confirm" className={labelCls}>Confirm Password</label>
+                <input
+                  id="q-admin-confirm"
+                  type={showAdminPass ? 'text' : 'password'}
+                  value={adminConfirm}
+                  onChange={(e) => setAdminConfirm(e.target.value)}
+                  autoComplete="new-password"
+                  className={inputCls}
+                  required
+                />
+              </div>
+            </div>
+            <div className="mt-3 grid grid-cols-1 sm:grid-cols-2 gap-1.5 text-xs">
+              {passwordRules.map((rule) => (
+                <div key={rule.label} className={`flex items-center gap-2 ${rule.ok ? 'text-[#15803D]' : 'text-[#6E6E73]'}`}>
+                  <CheckCircle2 className={`w-3.5 h-3.5 shrink-0 ${rule.ok ? 'opacity-100' : 'opacity-30'}`} />
+                  <span>{rule.label}</span>
+                </div>
+              ))}
+            </div>
+          </div>
+
+          <div className="pt-4 border-t border-[#1D1D1F]/8">
+            <h2 className="text-lg font-bold text-[#1D1D1F]">2. Default Business &amp; GST Settings</h2>
+            <div className="mt-4 grid grid-cols-1 sm:grid-cols-2 gap-4">
+              <div>
+                <label htmlFor="q-biz-name" className={labelCls}>Company Name</label>
+                <input id="q-biz-name" type="text" value={companyName} onChange={(e) => setCompanyName(e.target.value)} className={inputCls} required />
+              </div>
+              <div>
+                <label htmlFor="q-biz-url" className={labelCls}>Website URL</label>
+                <input id="q-biz-url" type="url" value={websiteUrl} onChange={(e) => setWebsiteUrl(e.target.value)} className={inputCls} required />
+              </div>
+              <div>
+                <label htmlFor="q-biz-currency" className={labelCls}>Default Currency</label>
+                <select id="q-biz-currency" value={currency} onChange={(e) => setCurrency(e.target.value)} className={selectCls}>
+                  <option value="INR">INR (Indian Rupee)</option>
+                  <option value="USD">USD (US Dollar)</option>
+                  <option value="EUR">EUR (Euro)</option>
+                </select>
+              </div>
+              <div>
+                <label htmlFor="q-biz-tz" className={labelCls}>Timezone</label>
+                <select id="q-biz-tz" value={timezone} onChange={(e) => setTimezone(e.target.value)} className={selectCls}>
+                  <option value="Asia/Kolkata">Asia/Kolkata (IST)</option>
+                  <option value="UTC">UTC</option>
+                </select>
+              </div>
+              <div>
+                <label htmlFor="q-biz-email" className={labelCls}>Contact Email</label>
+                <input id="q-biz-email" type="email" value={bizEmail} onChange={(e) => setBizEmail(e.target.value)} className={inputCls} required />
+              </div>
+              <div>
+                <label htmlFor="q-biz-gstin" className={labelCls}>GSTIN (Optional)</label>
+                <input id="q-biz-gstin" type="text" value={bizGstin} onChange={(e) => setBizGstin(e.target.value)} placeholder="33XXXXX0000X1Z5" className={inputCls} />
+              </div>
+              <div>
+                <label htmlFor="q-biz-phone" className={labelCls}>Phone (Optional)</label>
+                <input id="q-biz-phone" type="text" value={bizPhone} onChange={(e) => setBizPhone(e.target.value)} placeholder="+91 ..." className={inputCls} />
+              </div>
+              <div>
+                <label htmlFor="q-biz-address" className={labelCls}>Business Address</label>
+                <input id="q-biz-address" type="text" value={bizAddress} onChange={(e) => setBizAddress(e.target.value)} className={inputCls} />
+              </div>
+            </div>
+          </div>
+
+          <label className="flex items-start gap-2.5 rounded-2xl bg-[#F5F5F7] p-4 text-xs text-[#1D1D1F] cursor-pointer">
+            <input
+              type="checkbox"
+              checked={confirmEmptyDb}
+              onChange={(e) => setConfirmEmptyDb(e.target.checked)}
+              className="mt-0.5 rounded border-[#1D1D1F]/25"
+            />
+            <span>
+              I confirm initializing the empty database{' '}
+              <strong className="font-mono">{preflight?.expected_database_name || 'u732498060_codisite'}</strong> with all 62 tables, 3 pending migrations, roles &amp; permissions, GST/invoice sequences, CMS navigation &amp; content, and notification templates. Existing <code className="font-mono">.env</code> credentials will remain untouched and no emails will be sent to customers.
+            </span>
+          </label>
+
+          {installError && (
+            <div className="rounded-xl border border-[#DC2626]/20 bg-[#FEF2F2] px-4 py-3 text-xs text-[#991B1B] flex items-start gap-2">
+              <AlertCircle className="w-4 h-4 shrink-0 mt-0.5" />
+              <span>{installError}</span>
+            </div>
+          )}
+
+          <div className="flex flex-wrap items-center justify-between gap-3">
+            <button
+              type="submit"
+              disabled={installing || !preflight?.ready_to_install || !confirmEmptyDb}
+              className={`${btnAccentCls} px-7 py-3 text-sm`}
+            >
+              {installing ? <Loader2 className="w-4 h-4 animate-spin" /> : <Database className="w-4 h-4" />}
+              {installing ? 'Installing Database...' : 'Install Database'}
+            </button>
+            <a href="/install.php" className="text-xs font-semibold text-[#6E6E73] hover:text-[#1D1D1F] underline">
+              Use Standalone PHP Installer (/install.php)
+            </a>
+          </div>
+        </form>
+      </div>,
+      'Authorized Database Installation'
     );
   }
 

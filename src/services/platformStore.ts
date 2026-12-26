@@ -1285,7 +1285,83 @@ export interface InstallWizardStatus {
   requires_install_token: boolean;
   token_configured: boolean;
   env_file_found: boolean;
+  env_db_ready?: boolean;
+  expected_database_name?: string;
   error?: string;
+}
+
+export interface InstallPreflightReport {
+  ok: boolean;
+  ready_to_install: boolean;
+  database_connected: boolean;
+  select_1_ok: boolean;
+  database_name: string | null;
+  expected_database_name: string;
+  database_match: boolean;
+  connection_mode: 'tcp' | 'unix_socket' | null;
+  connection_time_ms: number | null;
+  mysql_version: string | null;
+  charset: string | null;
+  session_tz: string | null;
+  php_version: string;
+  extensions_ok: boolean;
+  env_file_found: boolean;
+  token_configured: boolean;
+  schema_file_exists: boolean;
+  total_tables: number;
+  required_tables_count: number;
+  missing_tables_count: number;
+  is_empty: boolean;
+  pending_migrations_count: number;
+  pending_migrations: string[];
+  privileges_checked: boolean;
+  privileges_verified: boolean;
+  missing_grants: string[];
+  is_installed: boolean;
+  readiness_state: string;
+  error?: string;
+}
+
+export interface AuthorizedInstallResult {
+  ok: boolean;
+  message: string;
+  schema_version: string;
+  schema_statements?: number;
+  migrations_applied: string[];
+  admin_username: string;
+  seed_counts?: Record<string, number>;
+  env_preserved?: boolean;
+  diagnostics?: {
+    ok: boolean;
+    database_connected: boolean;
+    select_1_ok: boolean;
+    database_name: string;
+    mysql_version: string;
+    charset: string;
+    session_tz: string;
+    connection_time_ms: number;
+    total_tables: number;
+    required_tables_count: number;
+    missing_tables_count: number;
+    applied_migrations_count: number;
+    pending_migrations_count: number;
+    schema_version: string;
+    privileges_verified: boolean | null;
+    is_installed: boolean;
+    readiness_state: string;
+    users_count: number;
+    roles_count: number;
+    permissions_count: number;
+    system_settings_count: number;
+    invoice_sequences_count: number;
+    invoice_templates_count: number;
+    notification_templates_count: number;
+    navigation_items_count: number;
+    pages_count: number;
+    env_preserved: boolean;
+    emails_sent: number;
+  };
+  redirect_to: string;
 }
 
 export interface InstallRequirementCheck {
@@ -1334,6 +1410,8 @@ export async function getInstallWizardStatus(): Promise<InstallWizardStatus> {
       requires_install_token: Boolean(data.requires_install_token ?? true),
       token_configured: Boolean(data.token_configured),
       env_file_found: Boolean(data.env_file_found),
+      env_db_ready: Boolean(data.env_db_ready),
+      expected_database_name: typeof data.expected_database_name === 'string' ? data.expected_database_name : undefined,
       error: data.error,
     };
   } catch (err) {
@@ -1470,4 +1548,41 @@ export async function runFullWebInstall(
   if (!ok) throw new Error(data.error || 'Installation failed.');
   return data;
 }
+
+export async function fetchInstallPreflight(installToken: string): Promise<InstallPreflightReport> {
+  const { ok, data } = await installerPost('preflight', installToken, {});
+  if (!ok && !data.error) {
+    throw new Error('Unable to inspect configured database.');
+  }
+  return data as InstallPreflightReport;
+}
+
+export async function runAuthorizedEnvInstall(
+  installToken: string,
+  payload: {
+    admin: { username: string; full_name: string; email: string; password: string };
+    business: {
+      company_name: string;
+      website_url: string;
+      currency: string;
+      timezone: string;
+      email: string;
+      logo_url: string;
+      phone: string;
+      address: string;
+      gstin: string;
+    };
+  }
+): Promise<AuthorizedInstallResult> {
+  const starter = createInitialEnterpriseState();
+  const { ok, data } = await installerPost('install_from_env', installToken, {
+    ...payload,
+    initial_state: starter,
+  });
+  if (!ok) {
+    throw new Error(data.error || 'Authorized database installation failed.');
+  }
+  return data as AuthorizedInstallResult;
+}
+
 
