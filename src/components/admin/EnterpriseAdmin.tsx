@@ -1,38 +1,10 @@
 import React, { useEffect, useMemo, useState } from 'react';
 import {
-  LayoutDashboard,
-  FileCode2,
-  Briefcase,
-  Layers,
-  Image as ImageIcon,
   Menu,
-  Palette,
-  Inbox,
-  Users,
-  Building2,
-  Package,
-  RefreshCw,
-  CalendarClock,
   ShieldCheck,
-  FolderKanban,
-  LifeBuoy,
-  FileText,
-  Receipt,
-  CreditCard,
-  TrendingDown,
-  BarChart3,
-  Bell,
-  Plug,
-  UserCog,
-  ClipboardList,
-  Settings,
   Database,
-  Server,
   LogOut,
   Search,
-  ExternalLink,
-  PanelLeftClose,
-  PanelLeftOpen,
   Lock,
   KeyRound,
   AlertTriangle,
@@ -95,6 +67,7 @@ import {
 } from './AdminSystem';
 import { btnPrimaryCls, btnSecondaryCls, inputCls, labelCls, ModalShell } from './AdminUi';
 import { ErrorBoundary } from '../common/ErrorBoundary';
+import { AdminSidebar } from './AdminSidebar';
 
 const VALID_MODULES: ModuleKey[] = [
   'dashboard',
@@ -155,73 +128,6 @@ function resolveAdminModule(raw?: string): { key: ModuleKey; unknown?: string } 
   if (MODULE_ALIASES[clean]) return { key: MODULE_ALIASES[clean] };
   return { key: 'dashboard', unknown: clean };
 }
-
-interface NavGroup {
-  title: string;
-  items: { key: ModuleKey; label: string; icon: React.ComponentType<{ className?: string }> }[];
-}
-
-const NAV_GROUPS: NavGroup[] = [
-  {
-    title: 'Overview',
-    items: [{ key: 'dashboard', label: 'Dashboard', icon: LayoutDashboard }],
-  },
-  {
-    title: 'Website Management',
-    items: [
-      { key: 'cms_pages', label: 'Pages & Builder', icon: FileCode2 },
-      { key: 'cms_services', label: 'Services', icon: Briefcase },
-      { key: 'cms_content', label: 'Solutions & Blog', icon: Layers },
-      { key: 'cms_media', label: 'Media Library', icon: ImageIcon },
-      { key: 'cms_navigation', label: 'Nav & Footer', icon: Menu },
-      { key: 'cms_theme', label: 'Theme & Brand', icon: Palette },
-      { key: 'enquiries', label: 'Enquiries', icon: Inbox },
-    ],
-  },
-  {
-    title: 'Client Management',
-    items: [{ key: 'clients', label: 'Clients CRM', icon: Users }],
-  },
-  {
-    title: 'Products & Vendors',
-    items: [
-      { key: 'vendors', label: 'Vendors', icon: Building2 },
-      { key: 'products', label: 'Products Catalog', icon: Package },
-    ],
-  },
-  {
-    title: 'Service Management',
-    items: [
-      { key: 'subscriptions', label: 'Subscriptions', icon: RefreshCw },
-      { key: 'renewals', label: 'Renewals Center', icon: CalendarClock },
-      { key: 'amc', label: 'AMC Contracts', icon: ShieldCheck },
-      { key: 'projects', label: 'Projects', icon: FolderKanban },
-      { key: 'tickets', label: 'Support Tickets', icon: LifeBuoy },
-    ],
-  },
-  {
-    title: 'Finance',
-    items: [
-      { key: 'quotations', label: 'Quotations', icon: FileText },
-      { key: 'invoices', label: 'Invoices & GST', icon: Receipt },
-      { key: 'payments', label: 'Payments', icon: CreditCard },
-      { key: 'expenses', label: 'Expenses', icon: TrendingDown },
-      { key: 'reports', label: 'Reports & Export', icon: BarChart3 },
-    ],
-  },
-  {
-    title: 'Administration',
-    items: [
-      { key: 'notifications', label: 'Notifications', icon: Bell },
-      { key: 'integrations', label: 'Integrations', icon: Plug },
-      { key: 'users', label: 'Users & Roles', icon: UserCog },
-      { key: 'audit', label: 'Audit Logs', icon: ClipboardList },
-      { key: 'settings', label: 'Settings', icon: Settings },
-      { key: 'backups', label: 'Backups', icon: Database },
-      { key: 'setup', label: 'Hostinger Setup', icon: Server },
-    ],
-  },
-];
 
 export function EnterpriseAdmin({
   state,
@@ -374,14 +280,6 @@ export function EnterpriseAdmin({
       setApplyingUpdate(false);
     }
   };
-
-  const visibleGroups = useMemo(() => {
-    const roles = Array.isArray(state.roles) ? state.roles : [];
-    return NAV_GROUPS.map((g) => ({
-      ...g,
-      items: g.items.filter((item) => canAccessModule(user, item.key, roles)),
-    })).filter((g) => g.items.length > 0);
-  }, [user, state.roles]);
 
   const selectModule = (mod: ModuleKey) => {
     setActiveMod(mod);
@@ -894,123 +792,24 @@ export function EnterpriseAdmin({
 
   return (
     <div className="min-h-screen bg-[#F5F5F7] flex">
-      {/* Desktop Sidebar */}
-      <aside
-        className={`hidden lg:flex flex-col bg-white border-r border-[#1D1D1F]/8 transition-all duration-200 shrink-0 no-print ${
-          sidebarOpen ? 'w-64' : 'w-[72px]'
-        }`}
-      >
-        <div className="h-16 px-4 flex items-center justify-between border-b border-[#1D1D1F]/8">
-          {sidebarOpen && (
-            <button
-              type="button"
-              onClick={() => selectModule('dashboard')}
-              className="text-lg font-extrabold tracking-tight text-[#1D1D1F] truncate cursor-pointer"
-            >
-              {state.theme?.logoTextPrimary || 'codi'}
-              <span className="text-[#007AFF]">{state.theme?.logoTextAccent || 'Cature'}</span>
-            </button>
-          )}
-          <button
-            type="button"
-            onClick={() => setSidebarOpen((s) => !s)}
-            className="p-2 rounded-lg text-[#6E6E73] hover:text-[#1D1D1F] hover:bg-[#F5F5F7] cursor-pointer"
-            aria-label="Toggle sidebar"
-          >
-            {sidebarOpen ? <PanelLeftClose className="w-4 h-4" /> : <PanelLeftOpen className="w-4 h-4" />}
-          </button>
-        </div>
-
-        <nav className="flex-1 overflow-y-auto px-3 py-4 space-y-5">
-          {visibleGroups.map((group) => (
-            <div key={group.title}>
-              {sidebarOpen && (
-                <div className="px-3 mb-1.5 text-[10px] font-bold uppercase tracking-[0.1em] text-[#6E6E73]">
-                  {group.title}
-                </div>
-              )}
-              <div className="space-y-0.5">
-                {group.items.map((item) => {
-                  const Icon = item.icon;
-                  const active = activeMod === item.key;
-                  return (
-                    <button
-                      key={item.key}
-                      type="button"
-                      onClick={() => selectModule(item.key)}
-                      title={item.label}
-                      className={`w-full flex items-center gap-3 rounded-xl px-3 py-2 text-sm font-medium transition cursor-pointer ${
-                        active
-                          ? 'bg-[#123B5D] text-white'
-                          : 'text-[#1D1D1F]/80 hover:bg-[#F5F5F7] hover:text-[#1D1D1F]'
-                      }`}
-                    >
-                      <Icon className="w-4 h-4 shrink-0" />
-                      {sidebarOpen && <span className="truncate">{item.label}</span>}
-                    </button>
-                  );
-                })}
-              </div>
-            </div>
-          ))}
-        </nav>
-
-        <div className="p-3 border-t border-[#1D1D1F]/8 space-y-1">
-          <button
-            type="button"
-            onClick={() => onNavigate('/')}
-            className="w-full flex items-center gap-3 rounded-xl px-3 py-2 text-xs font-medium text-[#6E6E73] hover:bg-[#F5F5F7] hover:text-[#1D1D1F] cursor-pointer"
-          >
-            <ExternalLink className="w-4 h-4 shrink-0" />
-            {sidebarOpen && <span>View Public Website</span>}
-          </button>
-          <button
-            type="button"
-            onClick={() => {
-              logoutAdmin();
-              setUser(null);
-            }}
-            className="w-full flex items-center gap-3 rounded-xl px-3 py-2 text-xs font-semibold text-[#DC2626] hover:bg-[#FEF2F2] cursor-pointer"
-          >
-            <LogOut className="w-4 h-4 shrink-0" />
-            {sidebarOpen && <span>Sign Out</span>}
-          </button>
-        </div>
-      </aside>
-
-      {/* Mobile Drawer */}
-      {mobileMenuOpen && (
-        <div className="fixed inset-0 z-50 lg:hidden flex">
-          <div className="w-72 max-w-[85vw] bg-white h-full shadow-2xl overflow-y-auto p-4 space-y-4">
-            <div className="flex items-center justify-between pb-3 border-b border-[#1D1D1F]/8">
-              <span className="text-lg font-extrabold text-[#1D1D1F]">codiCature Admin</span>
-              <button type="button" onClick={() => setMobileMenuOpen(false)} className="text-sm text-[#6E6E73]">Close</button>
-            </div>
-            {visibleGroups.map((group) => (
-              <div key={group.title} className="space-y-1">
-                <div className="text-[10px] font-bold uppercase tracking-[0.08em] text-[#6E6E73] px-2">{group.title}</div>
-                {group.items.map((item) => {
-                  const Icon = item.icon;
-                  return (
-                    <button
-                      key={item.key}
-                      type="button"
-                      onClick={() => selectModule(item.key)}
-                      className={`w-full flex items-center gap-2.5 rounded-xl px-3 py-2 text-sm font-medium ${
-                        activeMod === item.key ? 'bg-[#123B5D] text-white' : 'text-[#1D1D1F]'
-                      }`}
-                    >
-                      <Icon className="w-4 h-4" />
-                      {item.label}
-                    </button>
-                  );
-                })}
-              </div>
-            ))}
-          </div>
-          <div className="flex-1 bg-black/40" onClick={() => setMobileMenuOpen(false)} />
-        </div>
-      )}
+      {/* Reusable Collapsible Sidebar & Mobile/Tablet Drawer */}
+      <AdminSidebar
+        user={user}
+        roles={Array.isArray(state.roles) ? state.roles : []}
+        activeMod={activeMod}
+        logoPrimary={state.theme?.logoTextPrimary}
+        logoAccent={state.theme?.logoTextAccent}
+        desktopOpen={sidebarOpen}
+        onToggleDesktop={() => setSidebarOpen((s) => !s)}
+        mobileOpen={mobileMenuOpen}
+        onCloseMobile={() => setMobileMenuOpen(false)}
+        onSelectModule={selectModule}
+        onViewPublicSite={() => onNavigate('/')}
+        onSignOut={() => {
+          logoutAdmin();
+          setUser(null);
+        }}
+      />
 
       {/* Main Content */}
       <div className="flex-1 min-w-0 flex flex-col">
