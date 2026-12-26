@@ -17,6 +17,7 @@ import {
 } from './components/public/PublicPages';
 import { EnterpriseAdmin } from './components/admin/EnterpriseAdmin';
 import { InstallWizard } from './components/install/InstallWizard';
+import { ErrorBoundary } from './components/common/ErrorBoundary';
 
 interface ParsedRoute {
   pathname: string;
@@ -126,17 +127,17 @@ export function App() {
     }
     setRobotsMeta('index, follow');
     if (matchedService) {
-      document.title = matchedService.seo.metaTitle || `${matchedService.title} — ${storeState.company.brandName}`;
-      setDescriptionMeta(matchedService.seo.metaDescription || matchedService.summary);
+      document.title = matchedService.seo?.metaTitle || `${matchedService.title} — ${storeState.company.brandName}`;
+      setDescriptionMeta(matchedService.seo?.metaDescription || matchedService.summary || '');
     } else if (matchedProject) {
       document.title = `${matchedProject.title} — ${storeState.company.brandName}`;
-      setDescriptionMeta(matchedProject.summary);
+      setDescriptionMeta(matchedProject.summary || '');
     } else if (matchedPost) {
-      document.title = matchedPost.seo.metaTitle || `${matchedPost.title} — ${storeState.company.brandName}`;
-      setDescriptionMeta(matchedPost.seo.metaDescription || matchedPost.excerpt);
+      document.title = matchedPost.seo?.metaTitle || `${matchedPost.title} — ${storeState.company.brandName}`;
+      setDescriptionMeta(matchedPost.seo?.metaDescription || matchedPost.excerpt || '');
     } else if (matchedPage) {
-      document.title = matchedPage.seo.metaTitle || `${matchedPage.title} — ${storeState.company.brandName}`;
-      setDescriptionMeta(matchedPage.seo.metaDescription || `${storeState.company.brandName} — ${storeState.company.tagline}`);
+      document.title = matchedPage.seo?.metaTitle || `${matchedPage.title} — ${storeState.company.brandName}`;
+      setDescriptionMeta(matchedPage.seo?.metaDescription || `${storeState.company.brandName} — ${storeState.company.tagline}`);
     } else if (route.pathname === '/services') {
       document.title = `Services — ${storeState.company.brandName}`;
     } else if (route.pathname === '/solutions' || route.pathname === '/industries') {
@@ -155,16 +156,33 @@ export function App() {
   }, [isAdmin, isInstall, matchedPage, matchedService, matchedProject, matchedPost, route.pathname, storeState.company]);
 
   if (isInstall) {
-    return <InstallWizard onNavigate={navigate} />;
+    return (
+      <ErrorBoundary
+        resetKey={route.pathname}
+        title="Unable to render Setup Wizard"
+        onGoHome={() => navigate('/')}
+        homeLabel="Go to Homepage"
+      >
+        <InstallWizard onNavigate={navigate} />
+      </ErrorBoundary>
+    );
   }
 
   if (isAdmin) {
     return (
-      <EnterpriseAdmin
-        state={storeState}
-        initialModule={adminModule}
-        onNavigate={navigate}
-      />
+      <ErrorBoundary
+        resetKey={route.pathname}
+        title="Administration Console encountered an error"
+        description="Something went wrong displaying this admin screen. Your database records are safe."
+        onGoHome={() => navigate('/admin/dashboard')}
+        homeLabel="Go to Dashboard"
+      >
+        <EnterpriseAdmin
+          state={storeState}
+          initialModule={adminModule}
+          onNavigate={navigate}
+        />
+      </ErrorBoundary>
     );
   }
 
@@ -219,18 +237,19 @@ export function App() {
 
     // Home (/) and all dynamic CMS pages (e.g., /about, /our-story, /careers, custom slugs)
     if (matchedPage) {
+      const visibleSections = Array.isArray(matchedPage.sections)
+        ? matchedPage.sections.filter((sec) => sec && sec.visible)
+        : [];
       return (
         <div>
-          {matchedPage.sections
-            .filter((sec) => sec.visible)
-            .map((sec) => (
-              <SectionRenderer
-                key={sec.id}
-                section={sec}
-                state={storeState}
-                onNavigate={navigate}
-              />
-            ))}
+          {visibleSections.map((sec) => (
+            <SectionRenderer
+              key={sec.id}
+              section={sec}
+              state={storeState}
+              onNavigate={navigate}
+            />
+          ))}
         </div>
       );
     }
@@ -241,7 +260,16 @@ export function App() {
   return (
     <div className="min-h-screen flex flex-col bg-white text-[#1D1D1F]">
       <SiteNavbar state={storeState} currentPath={route.pathname} onNavigate={navigate} />
-      <main className="flex-1">{renderPublicView()}</main>
+      <main className="flex-1">
+        <ErrorBoundary
+          resetKey={route.pathname}
+          title="Unable to display this page"
+          onGoHome={() => navigate('/')}
+          homeLabel="Return Home"
+        >
+          {renderPublicView()}
+        </ErrorBoundary>
+      </main>
       <SiteFooter state={storeState} onNavigate={navigate} />
     </div>
   );

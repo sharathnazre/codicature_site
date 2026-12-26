@@ -37,6 +37,7 @@ import {
   listRedirects,
   listUsers,
   mutateEnterpriseState,
+  normalizeEnterpriseState,
   resetEnterpriseState,
   saveEnterpriseState,
   saveRedirect,
@@ -232,7 +233,25 @@ export function NotificationsPanel({ state }: { state: EnterpriseStoreState }) {
 // 2. INTEGRATIONS (SMTP & WHATSAPP BUSINESS API — NO PLAINTEXT SECRETS)
 // =========================================================================
 export function IntegrationsPanel({ state }: { state: EnterpriseStoreState }) {
-  const { smtp, whatsapp } = state.integrations;
+  const smtp = state.integrations?.smtp || {
+    enabled: false,
+    host: '',
+    port: 587,
+    encryption: 'tls' as const,
+    username: '',
+    senderName: 'codiCature',
+    senderEmail: 'info@codicature.com',
+    replyTo: 'info@codicature.com',
+    hasPasswordConfigured: false,
+  };
+  const whatsapp = state.integrations?.whatsapp || {
+    enabled: false,
+    businessAccountId: '',
+    phoneNumberId: '',
+    hasTokenConfigured: false,
+    webhookVerifyConfigured: false,
+    fallbackClickToChat: true,
+  };
   return (
     <div>
       <SectionHeader
@@ -290,6 +309,8 @@ export function IntegrationsPanel({ state }: { state: EnterpriseStoreState }) {
 // =========================================================================
 export function UsersRolesPanel({ state }: { state: EnterpriseStoreState }) {
   const [users, setUsers] = useState<EnterpriseUser[]>([]);
+  const [loadingUsers, setLoadingUsers] = useState(true);
+  const [loadError, setLoadError] = useState('');
   const [editing, setEditing] = useState<{
     id?: number;
     username: string;
@@ -303,7 +324,17 @@ export function UsersRolesPanel({ state }: { state: EnterpriseStoreState }) {
   const [notice, setNotice] = useState<{ type: 'success' | 'error'; text: string } | null>(null);
 
   const reload = async () => {
-    setUsers(await listUsers());
+    setLoadingUsers(true);
+    setLoadError('');
+    try {
+      const list = await listUsers();
+      setUsers(Array.isArray(list) ? list : []);
+    } catch (err) {
+      setUsers([]);
+      setLoadError(err instanceof Error ? err.message : 'Unable to load user accounts from server.');
+    } finally {
+      setLoadingUsers(false);
+    }
   };
 
   useEffect(() => {
@@ -344,6 +375,12 @@ export function UsersRolesPanel({ state }: { state: EnterpriseStoreState }) {
         }
       />
       <InlineNotice notice={notice} onDismiss={() => setNotice(null)} />
+      {loadError && (
+        <div className="rounded-2xl bg-[#FEF2F2] border border-[#DC2626]/20 px-4 py-3 text-xs text-[#991B1B] flex items-center justify-between gap-3">
+          <span>{loadError}</span>
+          <button type="button" onClick={reload} className="font-bold underline cursor-pointer">Retry</button>
+        </div>
+      )}
 
       <div className={`${cardCls} overflow-x-auto`}>
         <table className="w-full text-sm">
@@ -357,7 +394,17 @@ export function UsersRolesPanel({ state }: { state: EnterpriseStoreState }) {
             </tr>
           </thead>
           <tbody className="divide-y divide-[#1D1D1F]/6">
-            {users.map((u) => (
+            {loadingUsers ? (
+              <tr>
+                <td colSpan={5} className="px-5 py-8 text-center text-xs text-[#6E6E73]">Loading team accounts…</td>
+              </tr>
+            ) : users.length === 0 ? (
+              <tr>
+                <td colSpan={5} className="px-5 py-8 text-center text-xs text-[#6E6E73]">
+                  {loadError ? 'Unable to display users.' : 'No user accounts found.'}
+                </td>
+              </tr>
+            ) : users.map((u) => (
               <tr key={u.id}>
                 <td className="px-5 py-3.5">
                   <div className="font-semibold text-[#1D1D1F]">{u.full_name}</div>
@@ -460,6 +507,8 @@ export function UsersRolesPanel({ state }: { state: EnterpriseStoreState }) {
 // =========================================================================
 export function SettingsPanel({ state }: { state: EnterpriseStoreState }) {
   const c = state.company;
+  const bankAccounts = Array.isArray(c?.bankAccounts) ? c.bankAccounts : [];
+  const invoiceTemplates = Array.isArray(c?.invoiceTemplates) ? c.invoiceTemplates : [];
   const [notice, setNotice] = useState<{ type: 'success' | 'error'; text: string } | null>(null);
 
   const upd = (fn: (draft: EnterpriseStoreState) => void) => mutateEnterpriseState(fn);
@@ -469,14 +518,17 @@ export function SettingsPanel({ state }: { state: EnterpriseStoreState }) {
       id: uid('bk'),
       label: 'New Bank Account',
       bankName: '',
-      accountName: c.legalName,
+      accountName: c?.legalName || c?.brandName || 'codiCature',
       accountNumber: '',
       ifsc: '',
       branch: '',
       upiId: '',
-      isDefault: c.bankAccounts.length === 0,
+      isDefault: bankAccounts.length === 0,
     };
-    upd((d) => { d.company.bankAccounts.push(bank); });
+    upd((d) => {
+      if (!Array.isArray(d.company.bankAccounts)) d.company.bankAccounts = [];
+      d.company.bankAccounts.push(bank);
+    });
   };
 
   const addTemplate = () => {
@@ -492,7 +544,10 @@ export function SettingsPanel({ state }: { state: EnterpriseStoreState }) {
       showSignatory: true,
       footerText: 'Thank you for your business.',
     };
-    upd((d) => { d.company.invoiceTemplates.push(tpl); });
+    upd((d) => {
+      if (!Array.isArray(d.company.invoiceTemplates)) d.company.invoiceTemplates = [];
+      d.company.invoiceTemplates.push(tpl);
+    });
   };
 
   return (
@@ -509,15 +564,15 @@ export function SettingsPanel({ state }: { state: EnterpriseStoreState }) {
       <InlineNotice notice={notice} onDismiss={() => setNotice(null)} />
 
       <div className={`${cardCls} p-5 grid grid-cols-1 md:grid-cols-2 lg:grid-cols-3 gap-4`}>
-        <div><label className={labelCls}>Brand Name</label><input className={inputCls} value={c.brandName} onChange={(e) => upd((d) => { d.company.brandName = e.target.value; })} /></div>
-        <div><label className={labelCls}>Legal Name</label><input className={inputCls} value={c.legalName} onChange={(e) => upd((d) => { d.company.legalName = e.target.value; })} /></div>
-        <div><label className={labelCls}>Tagline</label><input className={inputCls} value={c.tagline} onChange={(e) => upd((d) => { d.company.tagline = e.target.value; })} /></div>
-        <div><label className={labelCls}>Public Email</label><input className={inputCls} value={c.email} onChange={(e) => upd((d) => { d.company.email = e.target.value; })} /></div>
-        <div><label className={labelCls}>Phone</label><input className={inputCls} value={c.phone} onChange={(e) => upd((d) => { d.company.phone = e.target.value; })} /></div>
-        <div><label className={labelCls}>WhatsApp</label><input className={inputCls} value={c.whatsapp} onChange={(e) => upd((d) => { d.company.whatsapp = e.target.value; })} /></div>
-        <div><label className={labelCls}>GSTIN</label><input className={`${inputCls} font-mono`} value={c.gstin} onChange={(e) => upd((d) => { d.company.gstin = e.target.value.toUpperCase(); })} /></div>
-        <div><label className={labelCls}>PAN</label><input className={`${inputCls} font-mono`} value={c.pan} onChange={(e) => upd((d) => { d.company.pan = e.target.value.toUpperCase(); })} /></div>
-        <div><label className={labelCls}>Invoice Prefix / FY</label><div className="flex gap-2"><input className={`${inputCls} font-mono`} value={c.invoicePrefix} onChange={(e) => upd((d) => { d.company.invoicePrefix = e.target.value; })} /><input className={`${inputCls} font-mono`} value={c.financialYear} onChange={(e) => upd((d) => { d.company.financialYear = e.target.value; })} /></div></div>
+        <div><label className={labelCls}>Brand Name</label><input className={inputCls} value={c?.brandName || ''} onChange={(e) => upd((d) => { d.company.brandName = e.target.value; })} /></div>
+        <div><label className={labelCls}>Legal Name</label><input className={inputCls} value={c?.legalName || ''} onChange={(e) => upd((d) => { d.company.legalName = e.target.value; })} /></div>
+        <div><label className={labelCls}>Tagline</label><input className={inputCls} value={c?.tagline || ''} onChange={(e) => upd((d) => { d.company.tagline = e.target.value; })} /></div>
+        <div><label className={labelCls}>Public Email</label><input className={inputCls} value={c?.email || ''} onChange={(e) => upd((d) => { d.company.email = e.target.value; })} /></div>
+        <div><label className={labelCls}>Phone</label><input className={inputCls} value={c?.phone || ''} onChange={(e) => upd((d) => { d.company.phone = e.target.value; })} /></div>
+        <div><label className={labelCls}>WhatsApp</label><input className={inputCls} value={c?.whatsapp || ''} onChange={(e) => upd((d) => { d.company.whatsapp = e.target.value; })} /></div>
+        <div><label className={labelCls}>GSTIN</label><input className={`${inputCls} font-mono`} value={c?.gstin || ''} onChange={(e) => upd((d) => { d.company.gstin = e.target.value.toUpperCase(); })} /></div>
+        <div><label className={labelCls}>PAN</label><input className={`${inputCls} font-mono`} value={c?.pan || ''} onChange={(e) => upd((d) => { d.company.pan = e.target.value.toUpperCase(); })} /></div>
+        <div><label className={labelCls}>Invoice Prefix / FY</label><div className="flex gap-2"><input className={`${inputCls} font-mono`} value={c?.invoicePrefix || ''} onChange={(e) => upd((d) => { d.company.invoicePrefix = e.target.value; })} /><input className={`${inputCls} font-mono`} value={c?.financialYear || ''} onChange={(e) => upd((d) => { d.company.financialYear = e.target.value; })} /></div></div>
       </div>
 
       {/* Bank Accounts */}
@@ -526,14 +581,16 @@ export function SettingsPanel({ state }: { state: EnterpriseStoreState }) {
           <h3 className="text-base font-bold text-[#1D1D1F]">Bank Accounts</h3>
           <button type="button" onClick={addBank} className={btnSecondaryCls}><Plus className="w-3.5 h-3.5" /> Add Bank Account</button>
         </div>
-        {c.bankAccounts.map((bk) => (
+        {bankAccounts.length === 0 ? (
+          <p className="text-xs text-[#6E6E73] py-2">No bank accounts configured yet. Add one to display payment details on invoices.</p>
+        ) : bankAccounts.map((bk) => (
           <div key={bk.id} className="grid grid-cols-1 md:grid-cols-6 gap-2.5 bg-[#F5F5F7]/60 rounded-xl p-3 items-center">
-            <input className={inputCls} placeholder="Bank Name" value={bk.bankName} onChange={(e) => upd((d) => { const x = d.company.bankAccounts.find((b) => b.id === bk.id); if (x) x.bankName = e.target.value; })} />
-            <input className={`${inputCls} font-mono`} placeholder="Account No" value={bk.accountNumber} onChange={(e) => upd((d) => { const x = d.company.bankAccounts.find((b) => b.id === bk.id); if (x) x.accountNumber = e.target.value; })} />
-            <input className={`${inputCls} font-mono`} placeholder="IFSC" value={bk.ifsc} onChange={(e) => upd((d) => { const x = d.company.bankAccounts.find((b) => b.id === bk.id); if (x) x.ifsc = e.target.value; })} />
-            <input className={inputCls} placeholder="UPI ID" value={bk.upiId} onChange={(e) => upd((d) => { const x = d.company.bankAccounts.find((b) => b.id === bk.id); if (x) x.upiId = e.target.value; })} />
-            <label className="flex items-center gap-1.5 text-xs font-medium cursor-pointer"><input type="checkbox" checked={bk.isDefault} onChange={() => upd((d) => { d.company.bankAccounts.forEach((b) => { b.isDefault = b.id === bk.id; }); })} /> Default</label>
-            <div className="flex justify-end"><button type="button" onClick={() => upd((d) => { d.company.bankAccounts = d.company.bankAccounts.filter((b) => b.id !== bk.id); })} className={btnIconCls}><Trash2 className="w-4 h-4 text-[#DC2626]" /></button></div>
+            <input className={inputCls} placeholder="Bank Name" value={bk.bankName || ''} onChange={(e) => upd((d) => { const x = (d.company.bankAccounts || []).find((b) => b.id === bk.id); if (x) x.bankName = e.target.value; })} />
+            <input className={`${inputCls} font-mono`} placeholder="Account No" value={bk.accountNumber || ''} onChange={(e) => upd((d) => { const x = (d.company.bankAccounts || []).find((b) => b.id === bk.id); if (x) x.accountNumber = e.target.value; })} />
+            <input className={`${inputCls} font-mono`} placeholder="IFSC" value={bk.ifsc || ''} onChange={(e) => upd((d) => { const x = (d.company.bankAccounts || []).find((b) => b.id === bk.id); if (x) x.ifsc = e.target.value; })} />
+            <input className={inputCls} placeholder="UPI ID" value={bk.upiId || ''} onChange={(e) => upd((d) => { const x = (d.company.bankAccounts || []).find((b) => b.id === bk.id); if (x) x.upiId = e.target.value; })} />
+            <label className="flex items-center gap-1.5 text-xs font-medium cursor-pointer"><input type="checkbox" checked={Boolean(bk.isDefault)} onChange={() => upd((d) => { (d.company.bankAccounts || []).forEach((b) => { b.isDefault = b.id === bk.id; }); })} /> Default</label>
+            <div className="flex justify-end"><button type="button" onClick={() => upd((d) => { d.company.bankAccounts = (d.company.bankAccounts || []).filter((b) => b.id !== bk.id); })} className={btnIconCls}><Trash2 className="w-4 h-4 text-[#DC2626]" /></button></div>
           </div>
         ))}
       </div>
@@ -544,19 +601,23 @@ export function SettingsPanel({ state }: { state: EnterpriseStoreState }) {
           <h3 className="text-base font-bold text-[#1D1D1F]">Invoice Templates</h3>
           <button type="button" onClick={addTemplate} className={btnSecondaryCls}><Plus className="w-3.5 h-3.5" /> Add Template</button>
         </div>
-        <div className="grid grid-cols-1 md:grid-cols-2 gap-3">
-          {c.invoiceTemplates.map((tpl) => (
-            <div key={tpl.id} className="rounded-xl bg-[#F5F5F7]/60 p-4 space-y-2">
-              <div className="flex items-center justify-between">
-                <input className={`${inputCls} font-semibold py-1.5`} value={tpl.name} onChange={(e) => upd((d) => { const x = d.company.invoiceTemplates.find((t) => t.id === tpl.id); if (x) x.name = e.target.value; })} />
-                <button type="button" onClick={() => upd((d) => { d.company.activeTemplateId = tpl.id; })} className={`ml-2 text-xs font-semibold whitespace-nowrap cursor-pointer ${c.activeTemplateId === tpl.id ? 'text-[#15803D]' : 'text-[#007AFF]'}`}>
-                  {c.activeTemplateId === tpl.id ? 'Active' : 'Use'}
-                </button>
+        {invoiceTemplates.length === 0 ? (
+          <p className="text-xs text-[#6E6E73] py-2">No invoice templates configured yet. Add a template to customize printed invoices.</p>
+        ) : (
+          <div className="grid grid-cols-1 md:grid-cols-2 gap-3">
+            {invoiceTemplates.map((tpl) => (
+              <div key={tpl.id} className="rounded-xl bg-[#F5F5F7]/60 p-4 space-y-2">
+                <div className="flex items-center justify-between">
+                  <input className={`${inputCls} font-semibold py-1.5`} value={tpl.name || ''} onChange={(e) => upd((d) => { const x = (d.company.invoiceTemplates || []).find((t) => t.id === tpl.id); if (x) x.name = e.target.value; })} />
+                  <button type="button" onClick={() => upd((d) => { d.company.activeTemplateId = tpl.id; })} className={`ml-2 text-xs font-semibold whitespace-nowrap cursor-pointer ${c?.activeTemplateId === tpl.id ? 'text-[#15803D]' : 'text-[#007AFF]'}`}>
+                    {c?.activeTemplateId === tpl.id ? 'Active' : 'Use'}
+                  </button>
+                </div>
+                <input className={`${inputCls} py-1.5 text-xs`} value={tpl.footerText || ''} onChange={(e) => upd((d) => { const x = (d.company.invoiceTemplates || []).find((t) => t.id === tpl.id); if (x) x.footerText = e.target.value; })} />
               </div>
-              <input className={`${inputCls} py-1.5 text-xs`} value={tpl.footerText} onChange={(e) => upd((d) => { const x = d.company.invoiceTemplates.find((t) => t.id === tpl.id); if (x) x.footerText = e.target.value; })} />
-            </div>
-          ))}
-        </div>
+            ))}
+          </div>
+        )}
       </div>
     </div>
   );
@@ -690,7 +751,7 @@ export function BackupsPanel({ state }: { state: EnterpriseStoreState }) {
         onConfirm={() => {
           if (restoreTarget?.snapshotJson) {
             try {
-              const parsed = JSON.parse(restoreTarget.snapshotJson) as EnterpriseStoreState;
+              const parsed = normalizeEnterpriseState(JSON.parse(restoreTarget.snapshotJson));
               saveEnterpriseState(parsed, true);
               setNotice({ type: 'success', text: 'Workspace restored from backup snapshot.' });
             } catch {

@@ -98,15 +98,201 @@ export function applyThemeTokens(theme: ThemeSettings): void {
   root.dataset.ccAnim = theme.animationIntensity;
 }
 
+function isPlainObject(value: unknown): value is Record<string, unknown> {
+  return typeof value === 'object' && value !== null && !Array.isArray(value);
+}
+
+function asArray<T>(value: unknown, fallback: T[]): T[] {
+  return Array.isArray(value) ? (value as T[]) : fallback;
+}
+
+function asNonEmptyArray<T>(value: unknown, fallback: T[]): T[] {
+  return Array.isArray(value) && value.length > 0 ? (value as T[]) : fallback;
+}
+
+function mergeDefinedStrings<T extends object>(base: T, incoming: unknown): T {
+  if (!isPlainObject(incoming)) return base;
+  const out: Record<string, unknown> = { ...(base as Record<string, unknown>) };
+  for (const key of Object.keys(incoming)) {
+    const val = incoming[key];
+    if (val !== undefined && val !== null) {
+      out[key] = val;
+    }
+  }
+  return out as T;
+}
+
+/**
+ * Deeply normalizes any partial, legacy, or minimal workspace payload (such as the
+ * compact bootstrap record written by standalone /setup.php) onto the full schema.
+ * Prevents undefined nested-object/array crashes across public and admin routes.
+ */
+export function normalizeEnterpriseState(
+  raw: unknown,
+  baseInput?: EnterpriseStoreState
+): EnterpriseStoreState {
+  const base = baseInput ? structuredClone(baseInput) : createInitialEnterpriseState();
+  if (!isPlainObject(raw)) return base;
+
+  const rawTheme = isPlainObject(raw.theme) ? raw.theme : undefined;
+  const rawCompany = isPlainObject(raw.company) ? raw.company : undefined;
+  const rawIntegrations = isPlainObject(raw.integrations) ? raw.integrations : undefined;
+
+  const mergedTheme: EnterpriseStoreState['theme'] = rawTheme
+    ? mergeDefinedStrings(base.theme, rawTheme)
+    : base.theme;
+  // Ensure brand wordmark and header style never become empty/undefined from partial seeds
+  if (!mergedTheme.logoTextPrimary) mergedTheme.logoTextPrimary = base.theme.logoTextPrimary;
+  if (!mergedTheme.logoTextAccent) mergedTheme.logoTextAccent = base.theme.logoTextAccent;
+  if (!mergedTheme.fontFamily) mergedTheme.fontFamily = base.theme.fontFamily;
+  if (!mergedTheme.headerStyle) mergedTheme.headerStyle = base.theme.headerStyle;
+  if (!Number.isFinite(Number(mergedTheme.borderRadiusPx))) {
+    mergedTheme.borderRadiusPx = base.theme.borderRadiusPx;
+  }
+
+  const mergedCompany: EnterpriseStoreState['company'] = rawCompany
+    ? {
+        ...mergeDefinedStrings(base.company, rawCompany),
+        socialLinks: mergeDefinedStrings(base.company.socialLinks, rawCompany.socialLinks),
+        locations: asNonEmptyArray(rawCompany.locations, base.company.locations),
+        bankAccounts: asArray(rawCompany.bankAccounts, base.company.bankAccounts),
+        invoiceTemplates: asNonEmptyArray(rawCompany.invoiceTemplates, base.company.invoiceTemplates),
+      }
+    : base.company;
+
+  // Normalize missing string properties to empty string / default so controlled inputs stay valid
+  mergedCompany.brandName = String(mergedCompany.brandName ?? base.company.brandName);
+  mergedCompany.legalName = String(mergedCompany.legalName ?? base.company.legalName);
+  mergedCompany.tagline = String(mergedCompany.tagline ?? base.company.tagline);
+  mergedCompany.website = String(mergedCompany.website ?? base.company.website);
+  mergedCompany.email = String(mergedCompany.email ?? base.company.email);
+  mergedCompany.phone = String(mergedCompany.phone ?? base.company.phone);
+  mergedCompany.whatsapp = String(mergedCompany.whatsapp ?? base.company.whatsapp);
+  mergedCompany.gstin = String(mergedCompany.gstin ?? '');
+  mergedCompany.pan = String(mergedCompany.pan ?? '');
+  mergedCompany.invoicePrefix = String(mergedCompany.invoicePrefix ?? base.company.invoicePrefix);
+  mergedCompany.financialYear = String(mergedCompany.financialYear ?? base.company.financialYear);
+  mergedCompany.activeTemplateId = String(
+    mergedCompany.activeTemplateId ?? mergedCompany.invoiceTemplates[0]?.id ?? base.company.activeTemplateId
+  );
+
+  const mergedIntegrations: EnterpriseStoreState['integrations'] = {
+    smtp: mergeDefinedStrings(base.integrations.smtp, rawIntegrations?.smtp),
+    whatsapp: mergeDefinedStrings(base.integrations.whatsapp, rawIntegrations?.whatsapp),
+  };
+
+  const sanitizePages = asNonEmptyArray(raw.pages, base.pages).map((p) => {
+    const pageObj: Record<string, unknown> = isPlainObject(p) ? p : {};
+    const seoObj = isPlainObject(pageObj.seo) ? pageObj.seo : {};
+    return {
+      ...p,
+      sections: Array.isArray(pageObj.sections) ? pageObj.sections : [],
+      revisions: Array.isArray(pageObj.revisions) ? pageObj.revisions : [],
+      seo: {
+        ...seoObj,
+        metaTitle: String(seoObj.metaTitle ?? pageObj.title ?? ''),
+        metaDescription: String(seoObj.metaDescription ?? ''),
+      },
+    };
+  });
+
+  const sanitizeServices = asNonEmptyArray(raw.services, base.services).map((s) => {
+    const svc: Record<string, unknown> = isPlainObject(s) ? s : {};
+    const seoObj = isPlainObject(svc.seo) ? svc.seo : {};
+    return {
+      ...s,
+      benefits: Array.isArray(svc.benefits) ? svc.benefits : [],
+      subServices: Array.isArray(svc.subServices) ? svc.subServices : [],
+      useCases: Array.isArray(svc.useCases) ? svc.useCases : [],
+      technologies: Array.isArray(svc.technologies) ? svc.technologies : [],
+      processSteps: Array.isArray(svc.processSteps) ? svc.processSteps : [],
+      faqs: Array.isArray(svc.faqs) ? svc.faqs : [],
+      seo: {
+        ...seoObj,
+        metaTitle: String(seoObj.metaTitle ?? svc.title ?? ''),
+        metaDescription: String(seoObj.metaDescription ?? svc.summary ?? ''),
+      },
+    };
+  });
+
+  const sanitizeBlogPosts = asArray(raw.blogPosts, base.blogPosts).map((b) => {
+    const post: Record<string, unknown> = isPlainObject(b) ? b : {};
+    const seoObj = isPlainObject(post.seo) ? post.seo : {};
+    return {
+      ...b,
+      seo: {
+        ...seoObj,
+        metaTitle: String(seoObj.metaTitle ?? post.title ?? ''),
+        metaDescription: String(seoObj.metaDescription ?? post.excerpt ?? ''),
+      },
+    };
+  });
+
+  const sanitizeClients = asArray(raw.clients, base.clients).map((c) => {
+    const cl: Record<string, unknown> = isPlainObject(c) ? c : {};
+    return {
+      ...c,
+      tags: Array.isArray(cl.tags) ? cl.tags : [],
+      contacts: Array.isArray(cl.contacts) ? cl.contacts : [],
+      documents: Array.isArray(cl.documents) ? cl.documents : [],
+    };
+  });
+
+  const sanitizeRoles = asNonEmptyArray(raw.roles, base.roles).map((r) => {
+    const role: Record<string, unknown> = isPlainObject(r) ? r : {};
+    return {
+      ...r,
+      modules: Array.isArray(role.modules) ? role.modules : [],
+      actions: Array.isArray(role.actions) ? role.actions : [],
+    };
+  });
+
+  return {
+    ...base,
+    version: typeof raw.version === 'number' ? raw.version : 2,
+    theme: mergedTheme,
+    company: mergedCompany,
+    navigation: asNonEmptyArray(raw.navigation, base.navigation),
+    footerColumns: asNonEmptyArray(raw.footerColumns, base.footerColumns),
+    pages: sanitizePages,
+    services: sanitizeServices,
+    solutions: asArray(raw.solutions, base.solutions),
+    technologies: asArray(raw.technologies, base.technologies),
+    portfolio: asArray(raw.portfolio, base.portfolio),
+    blogPosts: sanitizeBlogPosts,
+    media: asArray(raw.media, base.media),
+    enquiries: asArray(raw.enquiries, base.enquiries),
+    clients: sanitizeClients,
+    vendors: asArray(raw.vendors, base.vendors),
+    products: asArray(raw.products, base.products),
+    subscriptions: asArray(raw.subscriptions, base.subscriptions),
+    amcContracts: asArray(raw.amcContracts, base.amcContracts),
+    projects: asArray(raw.projects, base.projects),
+    tickets: asArray(raw.tickets, base.tickets),
+    quotations: asArray(raw.quotations, base.quotations),
+    invoices: asArray(raw.invoices, base.invoices),
+    payments: asArray(raw.payments, base.payments),
+    expenses: asArray(raw.expenses, base.expenses),
+    notificationRules: asArray(raw.notificationRules, base.notificationRules),
+    notificationTemplates: asArray(raw.notificationTemplates, base.notificationTemplates),
+    notificationLogs: asArray(raw.notificationLogs, base.notificationLogs),
+    integrations: mergedIntegrations,
+    roles: sanitizeRoles,
+    auditLogs: asArray(raw.auditLogs, base.auditLogs),
+    importJobs: asArray(raw.importJobs, base.importJobs),
+    backups: asArray(raw.backups, base.backups),
+  };
+}
+
 export function loadEnterpriseState(): EnterpriseStoreState {
   // In live MySQL mode, bootstrap structure cleanly until GET /api/platform.php?scope=public resolves
   if (!getSavedApiBaseUrl()) {
     try {
       const raw = window.localStorage.getItem(STORE_KEY);
       if (raw) {
-        const parsed = JSON.parse(raw) as EnterpriseStoreState;
-        if (parsed && parsed.version === 2 && parsed.theme && parsed.services) {
-          return parsed;
+        const parsed = JSON.parse(raw) as unknown;
+        if (isPlainObject(parsed) && parsed.version === 2) {
+          return normalizeEnterpriseState(parsed);
         }
       }
     } catch {
@@ -156,8 +342,8 @@ export async function hydratePublicFromApi(): Promise<void> {
       emitChange();
       return;
     }
-    const json = await res.json();
-    if (!json.initialized || !json.data) {
+    const json = await res.json().catch(() => null);
+    if (!isPlainObject(json) || !json.initialized || !isPlainObject(json.data)) {
       syncState = 'idle';
       emitChange();
       return;
@@ -165,20 +351,33 @@ export async function hydratePublicFromApi(): Promise<void> {
 
     const base = getEnterpriseState();
     const d = json.data;
-    const merged: EnterpriseStoreState = {
-      ...base,
-      theme: d.theme || base.theme,
-      company: { ...base.company, ...(d.company || {}) },
-      navigation: Array.isArray(d.navigation) && d.navigation.length > 0 ? d.navigation : base.navigation,
-      footerColumns: Array.isArray(d.footerColumns) && d.footerColumns.length > 0 ? d.footerColumns : base.footerColumns,
-      pages: Array.isArray(d.pages) && d.pages.length > 0 ? d.pages : base.pages,
-      services: Array.isArray(d.services) && d.services.length > 0 ? d.services : base.services,
-      solutions: Array.isArray(d.solutions) ? d.solutions : base.solutions,
-      technologies: Array.isArray(d.technologies) ? d.technologies : base.technologies,
-      portfolio: Array.isArray(d.portfolio) ? d.portfolio : base.portfolio,
-      blogPosts: Array.isArray(d.blogPosts) ? d.blogPosts : base.blogPosts,
-      media: Array.isArray(d.media) ? d.media : base.media,
-    };
+    const merged = normalizeEnterpriseState(
+      {
+        ...d,
+        // Preserve existing CRM/private modules untouched during public hydration
+        enquiries: base.enquiries,
+        clients: base.clients,
+        vendors: base.vendors,
+        products: base.products,
+        subscriptions: base.subscriptions,
+        amcContracts: base.amcContracts,
+        projects: base.projects,
+        tickets: base.tickets,
+        quotations: base.quotations,
+        invoices: base.invoices,
+        payments: base.payments,
+        expenses: base.expenses,
+        notificationRules: base.notificationRules,
+        notificationTemplates: base.notificationTemplates,
+        notificationLogs: base.notificationLogs,
+        integrations: base.integrations,
+        roles: base.roles,
+        auditLogs: base.auditLogs,
+        importJobs: base.importJobs,
+        backups: base.backups,
+      },
+      base
+    );
     remoteVersion = Number(json.version || 0);
     cachedState = merged;
     applyThemeTokens(merged.theme);
@@ -208,12 +407,15 @@ export async function hydrateAdminFromApi(): Promise<void> {
       headers: { Authorization: `Bearer ${memoryToken}` },
       cache: 'no-store',
     });
-    const json = await res.json().catch(() => ({}));
+    const json = await res.json().catch(() => null);
     if (!res.ok) {
-      throw new Error(json.error || 'Failed to load workspace from MySQL.');
+      const errMsg = isPlainObject(json) && typeof json.error === 'string'
+        ? json.error
+        : `Failed to load workspace from MySQL (HTTP ${res.status}).`;
+      throw new Error(errMsg);
     }
 
-    if (!json.initialized || !json.data) {
+    if (!isPlainObject(json) || !json.initialized || !isPlainObject(json.data)) {
       // First-time DB initialization: seed clean starter structure once into MySQL
       const starter = createInitialEnterpriseState();
       const seedRes = await fetch(`${apiEndpoint('platform')}?action=bootstrap_seed`, {
@@ -226,17 +428,19 @@ export async function hydrateAdminFromApi(): Promise<void> {
       });
       if (seedRes.ok) {
         const seedJson = await seedRes.json().catch(() => ({}));
-        remoteVersion = Number(seedJson.version || 1);
+        remoteVersion = Number((isPlainObject(seedJson) ? seedJson.version : 1) || 1);
       }
       cachedState = starter;
     } else {
       remoteVersion = Number(json.version || 1);
-      cachedState = { ...createInitialEnterpriseState(), ...json.data };
+      cachedState = normalizeEnterpriseState(json.data);
     }
     applyThemeTokens(cachedState!.theme);
     syncState = 'saved';
     emitChange();
   } catch (err) {
+    // Keep normalized cachedState so the admin UI stays renderable even on API failure
+    if (!cachedState) cachedState = createInitialEnterpriseState();
     syncState = 'error';
     syncError = err instanceof Error ? err.message : 'Unable to sync with MySQL.';
     emitChange();

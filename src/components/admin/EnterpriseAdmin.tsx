@@ -94,6 +94,67 @@ import {
   UsersRolesPanel,
 } from './AdminSystem';
 import { btnPrimaryCls, btnSecondaryCls, inputCls, labelCls, ModalShell } from './AdminUi';
+import { ErrorBoundary } from '../common/ErrorBoundary';
+
+const VALID_MODULES: ModuleKey[] = [
+  'dashboard',
+  'cms_pages',
+  'cms_services',
+  'cms_content',
+  'cms_media',
+  'cms_navigation',
+  'cms_theme',
+  'enquiries',
+  'clients',
+  'vendors',
+  'products',
+  'subscriptions',
+  'renewals',
+  'amc',
+  'projects',
+  'tickets',
+  'quotations',
+  'invoices',
+  'payments',
+  'expenses',
+  'reports',
+  'notifications',
+  'integrations',
+  'users',
+  'audit',
+  'settings',
+  'backups',
+  'setup',
+];
+
+const MODULE_ALIASES: Record<string, ModuleKey> = {
+  cms: 'cms_pages',
+  pages: 'cms_pages',
+  website: 'cms_pages',
+  services: 'cms_services',
+  content: 'cms_content',
+  blog: 'cms_content',
+  portfolio: 'cms_content',
+  media: 'cms_media',
+  navigation: 'cms_navigation',
+  nav: 'cms_navigation',
+  theme: 'cms_theme',
+  branding: 'cms_theme',
+  roles: 'users',
+  permissions: 'users',
+  logs: 'audit',
+  backup: 'backups',
+  hostinger: 'setup',
+  diagnostics: 'setup',
+};
+
+function resolveAdminModule(raw?: string): { key: ModuleKey; unknown?: string } {
+  const clean = (raw || '').trim().toLowerCase();
+  if (!clean) return { key: 'dashboard' };
+  if (VALID_MODULES.includes(clean as ModuleKey)) return { key: clean as ModuleKey };
+  if (MODULE_ALIASES[clean]) return { key: MODULE_ALIASES[clean] };
+  return { key: 'dashboard', unknown: clean };
+}
 
 interface NavGroup {
   title: string;
@@ -171,10 +232,17 @@ export function EnterpriseAdmin({
   initialModule?: string;
   onNavigate: (path: string) => void;
 }) {
+  const resolvedInit = useMemo(() => resolveAdminModule(initialModule), [initialModule]);
   const [user, setUser] = useState<EnterpriseUser | null>(() => getSessionUser());
-  const [activeMod, setActiveMod] = useState<ModuleKey>((initialModule as ModuleKey) || 'dashboard');
+  const [activeMod, setActiveMod] = useState<ModuleKey>(resolvedInit.key);
+  const [unknownSlug, setUnknownSlug] = useState<string | undefined>(resolvedInit.unknown);
   const [sidebarOpen, setSidebarOpen] = useState(true);
   const [mobileMenuOpen, setMobileMenuOpen] = useState(false);
+
+  useEffect(() => {
+    setActiveMod(resolvedInit.key);
+    setUnknownSlug(resolvedInit.unknown);
+  }, [resolvedInit]);
   const [globalQuery, setGlobalQuery] = useState('');
   const [showChangePw, setShowChangePw] = useState(false);
   const [currentPw, setCurrentPw] = useState('');
@@ -307,14 +375,16 @@ export function EnterpriseAdmin({
   };
 
   const visibleGroups = useMemo(() => {
+    const roles = Array.isArray(state.roles) ? state.roles : [];
     return NAV_GROUPS.map((g) => ({
       ...g,
-      items: g.items.filter((item) => canAccessModule(user, item.key, state.roles)),
+      items: g.items.filter((item) => canAccessModule(user, item.key, roles)),
     })).filter((g) => g.items.length > 0);
   }, [user, state.roles]);
 
   const selectModule = (mod: ModuleKey) => {
     setActiveMod(mod);
+    setUnknownSlug(undefined);
     setMobileMenuOpen(false);
     onNavigate(`/admin/${mod}`);
   };
@@ -323,20 +393,28 @@ export function EnterpriseAdmin({
     const q = globalQuery.trim().toLowerCase();
     if (!q) return [];
     const hits: { label: string; sub: string; mod: ModuleKey }[] = [];
-    state.clients
-      .filter((c) => c.organization_name.toLowerCase().includes(q))
+    (state.clients || [])
+      .filter((c) => (c.organization_name || '').toLowerCase().includes(q))
       .slice(0, 3)
       .forEach((c) => hits.push({ label: c.organization_name, sub: 'Client', mod: 'clients' }));
-    state.subscriptions
-      .filter((s) => s.service_name.toLowerCase().includes(q) || s.resource_identifier.toLowerCase().includes(q))
+    (state.subscriptions || [])
+      .filter(
+        (s) =>
+          (s.service_name || '').toLowerCase().includes(q) ||
+          (s.resource_identifier || '').toLowerCase().includes(q)
+      )
       .slice(0, 3)
       .forEach((s) => hits.push({ label: s.service_name, sub: `Subscription · ${s.expiry_date}`, mod: 'renewals' }));
-    state.invoices
-      .filter((i) => i.invoice_number.toLowerCase().includes(q) || i.client_name.toLowerCase().includes(q))
+    (state.invoices || [])
+      .filter(
+        (i) =>
+          (i.invoice_number || '').toLowerCase().includes(q) ||
+          (i.client_name || '').toLowerCase().includes(q)
+      )
       .slice(0, 3)
       .forEach((i) => hits.push({ label: i.invoice_number, sub: `Invoice · ${i.client_name}`, mod: 'invoices' }));
-    state.pages
-      .filter((p) => p.title.toLowerCase().includes(q))
+    (state.pages || [])
+      .filter((p) => (p.title || '').toLowerCase().includes(q))
       .slice(0, 2)
       .forEach((p) => hits.push({ label: p.title, sub: 'CMS Page', mod: 'cms_pages' }));
     return hits;
@@ -422,6 +500,16 @@ export function EnterpriseAdmin({
   };
 
   if (!user) {
+    if (!authStatus.checked) {
+      return (
+        <div className="min-h-screen bg-[#F5F5F7] flex items-center justify-center p-4">
+          <div className="flex flex-col items-center gap-3 text-[#6E6E73]">
+            <Loader2 className="w-6 h-6 animate-spin text-[#123B5D]" />
+            <p className="text-sm font-medium">Loading administration console…</p>
+          </div>
+        </div>
+      );
+    }
     if (authStatus.isLive && (!authStatus.dbConnected || !authStatus.schemaReady || authStatus.needsSetup)) {
       return (
         <div className="min-h-screen bg-[#F5F5F7] flex items-center justify-center p-4">
@@ -614,8 +702,8 @@ export function EnterpriseAdmin({
               <Lock className="w-5 h-5" />
             </div>
             <h1 className="text-2xl font-extrabold tracking-tight text-[#1D1D1F]">
-              {state.theme.logoTextPrimary}
-              <span className="text-[#007AFF]">{state.theme.logoTextAccent}</span> Console
+              {state.theme?.logoTextPrimary || 'codi'}
+              <span className="text-[#007AFF]">{state.theme?.logoTextAccent || 'Cature'}</span> Console
             </h1>
             <p className="text-sm text-[#6E6E73]">Private administration & business management portal</p>
           </div>
@@ -682,7 +770,24 @@ export function EnterpriseAdmin({
   }
 
   const renderPanel = () => {
-    if (!canAccessModule(user, activeMod, state.roles)) {
+    if (unknownSlug) {
+      return (
+        <div className="rounded-2xl bg-white border border-[#1D1D1F]/10 p-10 text-center space-y-3">
+          <h3 className="text-lg font-bold text-[#1D1D1F]">Admin Page Not Found</h3>
+          <p className="text-sm text-[#6E6E73]">
+            No console module matches <code className="font-mono text-[#123B5D]">/admin/{unknownSlug}</code>.
+          </p>
+          <button
+            type="button"
+            onClick={() => selectModule('dashboard')}
+            className={`${btnPrimaryCls} mx-auto`}
+          >
+            Go to Dashboard
+          </button>
+        </div>
+      );
+    }
+    if (!canAccessModule(user, activeMod, state.roles || [])) {
       return (
         <div className="rounded-2xl bg-white border border-[#1D1D1F]/10 p-10 text-center">
           <h3 className="text-lg font-bold text-[#1D1D1F]">Access Restricted</h3>
@@ -767,8 +872,8 @@ export function EnterpriseAdmin({
               onClick={() => selectModule('dashboard')}
               className="text-lg font-extrabold tracking-tight text-[#1D1D1F] truncate cursor-pointer"
             >
-              {state.theme.logoTextPrimary}
-              <span className="text-[#007AFF]">{state.theme.logoTextAccent}</span>
+              {state.theme?.logoTextPrimary || 'codi'}
+              <span className="text-[#007AFF]">{state.theme?.logoTextAccent || 'Cature'}</span>
             </button>
           )}
           <button
@@ -1004,7 +1109,17 @@ export function EnterpriseAdmin({
           </div>
         )}
 
-        <main className="flex-1 p-4 sm:p-6 lg:p-8 max-w-[1600px] w-full mx-auto">{renderPanel()}</main>
+        <main className="flex-1 p-4 sm:p-6 lg:p-8 max-w-[1600px] w-full mx-auto">
+          <ErrorBoundary
+            resetKey={`${activeMod}:${unknownSlug || ''}`}
+            title="Unable to display this admin module"
+            description="A runtime error occurred while rendering this section. Your data has not been modified."
+            onGoHome={() => selectModule('dashboard')}
+            homeLabel="Go to Dashboard"
+          >
+            {renderPanel()}
+          </ErrorBoundary>
+        </main>
       </div>
 
       <ModalShell
